@@ -15,7 +15,7 @@ from adapters.outbound.sql_mission_repository import DISTRIBUTION_COLUMN
 
 log = logging.getLogger(__name__)
 
-SHARD_COUNT = 12  # 4 шарди на кожен з 3 воркерів — легко читати в демо
+SHARD_COUNT = 3  # 4 шарди на кожен з 3 воркерів — легко читати в демо
 
 
 @dataclass(frozen=True)
