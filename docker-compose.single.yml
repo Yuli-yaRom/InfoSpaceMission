@@ -8,7 +8,10 @@ name: infospace-single
 
 services:
   citus-coordinator:
-    image: citusdata/citus:12.1
+    # Citus 12.1.6, зібраний під архітектуру хоста (docker/citus/Dockerfile): офіційний образ — лише amd64,
+    # і на Mac з Apple Silicon працює через емуляцію x86 (Rosetta), що помітно повільніше
+    image: infospacemission-citus:12.1.6
+    build: ./docker/citus
     restart: unless-stopped
     environment:
       POSTGRES_USER: space
@@ -18,10 +21,17 @@ services:
       - citus_single:/var/lib/postgresql/data
     ports:
       - "5432:5432"
+    # init: true — PID 1 у контейнері стає мінімальний init (tini), а не сам PostgreSQL. Без нього процеси
+    # healthcheck, які Docker обірвав по тайм-ауту, «всиновлює» postmaster; коли такий pg_isready завершується
+    # з кодом 2, PostgreSQL 16 вважає це аварією свого процесу і перезапускає ВСІ з'єднання вузла
+    # ("server process exited with exit code 2"). Під навантаженням це валило всі воркери одночасно
+    init: true
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U space -d space"]
+      # pg_isready здається сам (-t 5) раніше, ніж Docker уб'є перевірку (timeout 10s): під навантаженням
+      # відповідь буває повільною, а вбита перевірка лишає «осиротілий» pg_isready (див. init: true)
+      test: ["CMD-SHELL", "pg_isready -U space -d space -t 5"]
       interval: 5s
-      timeout: 3s
+      timeout: 10s
       retries: 30
 
   elasticsearch:

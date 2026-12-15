@@ -10,9 +10,9 @@
 flowchart LR
     UI[Браузер / UI] --> APP[FastAPI-застосунок]
     APP -->|DATABASE_URL — лише сюди| C[(Citus coordinator<br/>метадані pg_dist_*)]
-    C --> W1[(citus-worker-1<br/>4 шарди)]
-    C --> W2[(citus-worker-2<br/>4 шарди)]
-    C --> W3[(citus-worker-3<br/>4 шарди)]
+    C --> W1[(citus-worker-1<br/>1 шард)]
+    C --> W2[(citus-worker-2<br/>1 шард)]
+    C --> W3[(citus-worker-3<br/>1 шард)]
     APP -. map-reduce: напряму .-> W1
     APP -. map-reduce: напряму .-> W2
     APP -. map-reduce: напряму .-> W3
@@ -22,8 +22,8 @@ flowchart LR
 
 | Вузол | Образ | Роль | Порт назовні |
 |---|---|---|---|
-| `citus-coordinator` | citusdata/citus:12.1 | Маршрутизатор запитів + метадані кластера | 5432 |
-| `citus-worker-1..3` | citusdata/citus:12.1 | Шарди таблиці `missions` (по 4 на вузол) | — (лише мережа compose) |
+| `citus-coordinator` | infospacemission-citus:12.1.6 (Citus 12.1.6, `docker/citus/Dockerfile`) | Маршрутизатор запитів + метадані кластера | 5432 |
+| `citus-worker-1..3` | infospacemission-citus:12.1.6 (Citus 12.1.6, `docker/citus/Dockerfile`) | Шарди таблиці `missions` (по 1 на вузол) | — (лише мережа compose) |
 | `elasticsearch` | elasticsearch:8.11.1 | Повнотекстовий пошук, схожі місії | 9200 |
 | `redis` | redis:7-alpine | Кеш пошуку й рекомендацій, останні запити | 6379 |
 | `app` | наш Dockerfile | API + UI | 8000 |
@@ -38,13 +38,28 @@ flowchart LR
 | chunks | шарди (`missions_102008` … `missions_102019`), 12 штук |
 | балансувальник | `citus_rebalance_start()` |
 | `db.missions.getShardDistribution()` | `GET /api/sharding/distribution` (view `citus_shards` + `run_command_on_shards`) |
-| `explain()`: `SINGLE_SHARD` vs `SHARD_MERGE` | `GET /api/sharding/explain`: `Task Count: 1` vs `Task Count: 12` |
+| `explain()`: `SINGLE_SHARD` vs `SHARD_MERGE` | `GET /api/sharding/explain`: `Task Count: 1` vs `Task Count: 3` |
 | orphan documents під час міграції chunks | осиротілі розміщення шардів під час `citus_move_shard_placement` |
 
 ## 3. Ключ шардування: `id` (хеш)
 
-Таблицю розподілено так: `create_distributed_table('missions', 'id', shard_count => 12)`.
+Таблицю розподілено так: `create_distributed_table('missions', 'id', shard_count => 3)` — по одному шарду
+на воркер (`SHARD_COUNT` у `adapters/outbound/citus_cluster.py`).
 `id` — UUIDv4, Citus хешує його й кладе рядок у шард за діапазоном хешу.
+
+> Заміри в цьому розділі (розподіл по шардах, `Task Count`, порівняння ключів) зроблено ще з 12 шардами
+> (по 4 на воркер). Висновки щодо вибору ключа від кількості шардів не залежать.
+
+**Зміна кількості шардів на наявній таблиці.** `create_distributed_table` виконується лише для нової таблиці,
+тож зміна `SHARD_COUNT` на вже розподілену таблицю не впливає — застосунок при старті лише попереджає в лозі.
+Перерозподілити (переписує всю таблицю й блокує запис на весь час; тимчасово потрібно ще стільки ж місця на
+диску, скільки займає таблиця). Краще зупинити застосунок, щоб генератор не чекав на блокування:
+```bash
+docker compose stop app
+docker compose exec citus-coordinator psql -U space -c "SELECT alter_distributed_table('missions', shard_count := 3)"
+docker compose start app
+```
+Інший шлях — почати з порожніх томів (`docker compose down -v`), тоді застосунок одразу створить 3 шарди.
 
 **Чому `id`:**
 - **Рівномірно.** Хеш випадкового UUID розносить записи порівну: ~33 / 33 / 34 % по вузлах, 1400–1500 рядків на кожен із 12 шардів (замір на 17 461 рядку).

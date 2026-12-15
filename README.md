@@ -12,7 +12,7 @@ ORM-моделі та зв'язки — [docs/orm.md](docs/orm.md).
 
 | Сховище | Роль | Адаптер |
 |---|---|---|
-| **PostgreSQL + Citus** | Основне сховище; координатор + 3 воркери, 12 шардів за хешем `id` (п. 13) | `adapters/outbound/sql_mission_repository.py`, `citus_cluster.py`, `citus_sharding_adapter.py` |
+| **PostgreSQL + Citus** | Основне сховище; координатор + 3 воркери, 3 шарди за хешем `id` (по одному на воркер) (п. 13) | `adapters/outbound/sql_mission_repository.py`, `citus_cluster.py`, `citus_sharding_adapter.py` |
 | **Elasticsearch** | Повнотекстовий пошук (`english`-аналізатор, підсвічування), схожі місії (п. 15) | `adapters/outbound/elasticsearch_adapter.py` |
 | **Redis** | Кеш пошуку `search:<hash>` і рекомендацій (TTL 5 хв), останні запити (п. 15) | `adapters/outbound/redis_adapter.py` |
 
