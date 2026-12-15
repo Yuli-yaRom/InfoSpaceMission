@@ -21,6 +21,24 @@ class MissionDTO(MissionCreateRequest):
     id: str
 
 
+class AgencyDTO(BaseModel):
+    id: str        # як у MissionDTO.agency_id
+    name: str
+    country: str
+
+
+class CelestialBodyDTO(BaseModel):
+    id: str        # як у MissionDTO.celestial_body_id
+    name: str
+    kind: str      # планета, супутник…
+
+
+class MissionDetailsDTO(MissionDTO):
+    """Місія разом із записами довідників (None — у довіднику такого id немає)."""
+    agency: Optional[AgencyDTO] = None
+    celestial_body: Optional[CelestialBodyDTO] = None
+
+
 class MissionFilter(BaseModel):
     body: Optional[str] = None
     type: Optional[str] = None

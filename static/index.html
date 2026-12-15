@@ -490,11 +490,14 @@ $('next').addEventListener('click', () => { offset += PAGE; loadMissions(); });
 
 // ---- Картка місії ----
 async function showDetail(id) {
-  const res = await fetch('/api/missions/' + encodeURIComponent(id));
+  const res = await fetch('/api/missions/' + encodeURIComponent(id) + '/details');
   if (!res.ok) return;
   const m = await res.json();
   $('detail-title').textContent = m.name;
   const dl = $('detail-body'); dl.replaceChildren();
+  // Повні назви з довідників (ORM-зв'язки місії); немає в довіднику — лишається код
+  if (m.agency) m.agency_id = `${m.agency.id} — ${m.agency.name} (${m.agency.country})`;
+  if (m.celestial_body) m.celestial_body_id = `${m.celestial_body.name} (${m.celestial_body.kind})`;
   const labels = { type:'Тип', status:'Статус', agency_id:'Агентство', celestial_body_id:'Тіло', launch_year:'Рік запуску', description:'Опис', report:'Звіт', id:'ID' };
   for (const [k, label] of Object.entries(labels)) {
     const dt = document.createElement('dt'); dt.textContent = label;

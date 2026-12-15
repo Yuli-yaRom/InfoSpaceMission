@@ -14,7 +14,7 @@ from application.search_sync import SearchSync
 from application.write_ledger import WriteLedger
 from domain.dtos import RecommendationDTO
 from domain.mission_dtos import (
-    MissionCreateRequest, MissionDTO, MissionFilter, MissionPageDTO, RecentQueryDTO,
+    MissionCreateRequest, MissionDetailsDTO, MissionDTO, MissionFilter, MissionPageDTO, RecentQueryDTO,
     SearchPageDTO, SearchResultDTO, StatsDTO,
 )
 
@@ -34,6 +34,9 @@ class MissionQueryService(MissionQueryUseCase):
 
     async def get_mission(self, mission_id: str) -> Optional[MissionDTO]:
         return await self._repo.find_by_id(mission_id)
+
+    async def get_details(self, mission_id: str) -> Optional[MissionDetailsDTO]:
+        return await self._repo.find_details(mission_id)
 
     async def get_stats(self) -> StatsDTO:
         return StatsDTO(total_documents=await self._repo.count())
