@@ -16,7 +16,7 @@ from domain.mission_dtos import (
     ExplainDTO, MissionDTO, NodeHealthDTO, NodeTotalDTO, ShardDistributionDTO, ShardInfoDTO,
 )
 
-SHARD_COUNT = 12
+SHARD_COUNT = 3
 NODES = ["fake-worker-1", "fake-worker-2", "fake-worker-3"]
 _FIRST_SHARD_ID = 102008  # як у Citus: shardid починаються з 102008
 _TOKEN = re.compile(r"[^a-z]+")
