@@ -1,7 +1,7 @@
 """Адаптер Citus для демонстрації шардінгу (п. 13) і map-фази (п. 14).
 
 * distribution() — аналог getShardDistribution(): рядки та розмір кожного шарда і вузла;
-* explain()      — аналог explain(): "Task Count: 1" (запит за id, один шард) vs "Task Count: 12" (усі);
+* explain()      — аналог explain(): "Task Count: 1" (запит за id, один шард) vs "Task Count: N" (усі шарди);
 * placements()/run_map() — пряме підключення до кожного воркера в обхід координатора.
 """
 import asyncio

@@ -15,7 +15,7 @@ from adapters.outbound.sql_mission_repository import DISTRIBUTION_COLUMN
 
 log = logging.getLogger(__name__)
 
-SHARD_COUNT = 3  # 4 шарди на кожен з 3 воркерів — легко читати в демо
+SHARD_COUNT = 3  # по одному шарду на кожен з 3 воркерів
 
 
 @dataclass(frozen=True)
@@ -49,6 +49,17 @@ def parse_workers(spec: str) -> List[Tuple[str, int]]:
     return out
 
 
+async def _ensure_authinfo(conn: asyncpg.Connection, creds: PgConn) -> None:
+    """Ідемпотентно: рядок pg_dist_authinfo з паролем для з'єднань Citus між вузлами."""
+    try:
+        if not await conn.fetchval("SELECT count(*) FROM pg_dist_authinfo WHERE nodeid = 0 AND rolename = $1",
+                                   creds.user):
+            await conn.execute("INSERT INTO pg_dist_authinfo (nodeid, rolename, authinfo) VALUES (0, $1, $2)",
+                               creds.user, f"password={creds.password}")
+    except Exception as e:  # noqa: BLE001
+        log.warning("Citus: не вдалося записати pg_dist_authinfo: %s", e)
+
+
 async def setup_citus(coordinator: PgConn, coordinator_host: str, workers: List[Tuple[str, int]]) -> bool:
     """Повертає False, якщо розширення citus недоступне (звичайний PostgreSQL) — тоді таблиця лишається локальною."""
     conn = await coordinator.connect()
@@ -73,6 +84,7 @@ async def setup_citus(coordinator: PgConn, coordinator_host: str, workers: List[
                 raise
             try:
                 await wconn.execute("CREATE EXTENSION IF NOT EXISTS citus")
+                await _ensure_authinfo(wconn, coordinator)
             finally:
                 await wconn.close()
 
@@ -80,21 +92,16 @@ async def setup_citus(coordinator: PgConn, coordinator_host: str, workers: List[
             await conn.execute("SELECT citus_set_coordinator_host($1, $2)", coordinator_host, coordinator.port)
         if not workers:
             # Один вузол (docker-compose.single.yml): шарди зберігає сам координатор —
-            # той самий Citus і ті самі 12 шардів, лише без розподілу по машинах. Так порівняння
+            # той самий Citus і ті самі SHARD_COUNT шардів, лише без розподілу по машинах. Так порівняння
             # «1 вузол vs 3 воркери» відрізняється тільки кількістю вузлів
             await conn.execute("SELECT citus_set_node_property($1, $2, 'shouldhaveshards', true)",
                                coordinator_host, coordinator.port)
             log.info("Citus: режим одного вузла — шарди на координаторі")
-        # Пароль для з'єднань координатора з воркерами (nodeid 0 — для всіх вузлів). Локальним
-        # воркерам у compose він не потрібен (trust у мережі compose), а воркеру на іншому комп'ютері
-        # (docs/multi_host.md) — потрібен, бо там вхід лише за паролем
-        try:
-            if not await conn.fetchval("SELECT count(*) FROM pg_dist_authinfo WHERE nodeid = 0 AND rolename = $1",
-                                       coordinator.user):
-                await conn.execute("INSERT INTO pg_dist_authinfo (nodeid, rolename, authinfo) VALUES (0, $1, $2)",
-                                   coordinator.user, f"password={coordinator.password}")
-        except Exception as e:  # noqa: BLE001
-            log.warning("Citus: не вдалося записати pg_dist_authinfo: %s", e)
+        # Пароль для з'єднань між вузлами (pg_dist_authinfo, nodeid 0 — для всіх вузлів). Потрібен на
+        # КОЖНОМУ вузлі: координатор з'єднується з воркерами, а фоновий процес кожного воркера
+        # (відновлення розподілених транзакцій, раз на хвилину) — з координатором, який без пароля не
+        # пускає. Citus не копіює цю таблицю на вже додані воркери, тож пишемо її сюди і на кожен воркер
+        await _ensure_authinfo(conn, coordinator)
 
         for host, port in workers:
             exists = await conn.fetchval(
@@ -109,6 +116,17 @@ async def setup_citus(coordinator: PgConn, coordinator_host: str, workers: List[
             await conn.execute(
                 f"SELECT create_distributed_table('missions', '{DISTRIBUTION_COLUMN}', shard_count => {SHARD_COUNT})")
             log.info("Citus: таблицю missions розподілено за %s на %d шардів", DISTRIBUTION_COLUMN, SHARD_COUNT)
+        else:
+            # create_distributed_table виконується лише для нової таблиці, тож зміна SHARD_COUNT на наявну
+            # таблицю не впливає. Автоматично не перерозподіляємо: alter_distributed_table переписує всю
+            # таблицю й блокує запис на весь час (на десятках ГБ — години). Лише попереджаємо
+            actual = await conn.fetchval(
+                "SELECT count(*) FROM pg_dist_shard WHERE logicalrelid = 'missions'::regclass")
+            if actual != SHARD_COUNT:
+                log.warning("Citus: таблиця missions має %d шардів, а SHARD_COUNT = %d. Перерозподілити "
+                            "(переписує таблицю, блокує запис; див. docs/db_topology.md): "
+                            "SELECT alter_distributed_table('missions', shard_count := %d);",
+                            actual, SHARD_COUNT, SHARD_COUNT)
         return True
     finally:
         await conn.close()
