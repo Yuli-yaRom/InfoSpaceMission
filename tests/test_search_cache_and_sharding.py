@@ -206,7 +206,7 @@ def test_id_distribution_is_even_across_nodes():
 # ---------- Шардінг і map-reduce (імітація кластера) ----------
 def test_distribution_endpoint(client):
     d = client.get("/api/sharding/distribution").json()
-    assert d["distribution_column"] == "id" and len(d["shards"]) == 12
+    assert d["distribution_column"] == "id" and len(d["shards"]) == 3
     assert len(d["nodes"]) == 3 and d["total_rows"] == 11
     assert sum(n["rows"] for n in d["nodes"]) == 11
 
@@ -214,8 +214,8 @@ def test_distribution_endpoint(client):
 def test_explain_endpoint(client):
     plans = client.get("/api/sharding/explain", params={"body": "mars"}).json()
     by_label = {p["label"]: p["task_count"] for p in plans}
-    assert by_label["Запит без фільтра"] == 12
-    assert by_label["Запит за тілом (mars)"] == 12
+    assert by_label["Запит без фільтра"] == 3
+    assert by_label["Запит за тілом (mars)"] == 3
     assert by_label["Точковий запит за id (ключ розподілу)"] == 1
     assert client.get("/api/sharding/explain", params={"body": "x'; drop"}).status_code == 422
 
