@@ -40,6 +40,9 @@ class InMemoryMissionRepository(MissionRepositoryPort):
     async def find_by_id(self, mission_id: str) -> Optional[MissionDTO]:
         return self._items.get(mission_id)
 
+    async def find_by_ids(self, ids: List[str]) -> List[MissionDTO]:
+        return [self._items[i] for i in ids if i in self._items]
+
     async def find_by_filters(self, flt: MissionFilter) -> List[MissionDTO]:
         found = sorted((m for m in self._items.values() if _match(m, flt)),
                        key=lambda m: m.launch_year, reverse=True)
@@ -55,11 +58,13 @@ class InMemoryMissionRepository(MissionRepositoryPort):
         for i in range(0, len(items), batch_size):
             yield items[i:i + batch_size]
 
-    async def insert_bulk(self, missions: List[MissionDTO], idempotent: bool = False) -> None:
+    async def insert_bulk(self, missions: List[MissionDTO], idempotent: bool = False) -> int:
+        before = len(self._items)
         for m in missions:
             if m.id in self._items and not idempotent:
                 raise ValueError(f"duplicate key id={m.id}")
             self._items.setdefault(m.id, m)
+        return len(self._items) - before
 
     async def update_status(self, ids: List[str], status: str) -> int:
         n = 0

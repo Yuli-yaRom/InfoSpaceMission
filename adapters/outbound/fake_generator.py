@@ -9,6 +9,8 @@
   (ідемпотентно, ON CONFLICT DO NOTHING) з паузою, поки БД не прийме. Тим часом буфер
   накопичує нові пачки до `buffer_limit` рядків, далі продюсер пригальмовує (backpressure).
   Отже згенеровано = записано + у буфері — жоден рядок не губиться;
+* копія буфера лежить на диску (BufferJournalPort): після падіння застосунку незаписані пачки
+  читаються звідти й дописуються (теж ідемпотентно);
 * окремий цикл (бонус) виконує UPDATE / DELETE за id і масові UPDATE під час запису.
 """
 import asyncio
@@ -20,7 +22,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from typing import Callable, Deque, Dict, List, Optional, Tuple
 
-from application.mission_ports import GeneratorControlPort
+from application.mission_ports import BufferJournalPort, GeneratorControlPort
 from application.mission_services import MissionCommandService
 from application.write_ledger import now_iso
 from domain.mission_dtos import (
@@ -66,11 +68,13 @@ EventSink = Callable[[str, str], None]  # (level, message)
 
 
 class _Batch:
-    __slots__ = ("rows", "attempts")
+    __slots__ = ("rows", "attempts", "key", "restored")
 
-    def __init__(self, rows: List[MissionDTO]):
+    def __init__(self, rows: List[MissionDTO], key: Optional[str] = None, restored: bool = False):
         self.rows = rows
         self.attempts = 0
+        self.key = key              # ім'я копії на диску (None — журнал вимкнено)
+        self.restored = restored    # пачка з попереднього запуску: могла встигнути записатися
 
 
 class _IdPool:
@@ -113,11 +117,14 @@ class FakeGeneratorAdapter(GeneratorControlPort):
     MOD_TICK = 0.2
 
     def __init__(self, commands: MissionCommandService, settings: Optional[GeneratorSettingsDTO] = None,
-                 buffer_limit: int = 100_000, retry_max_s: float = 5.0):
+                 buffer_limit: int = 100_000, retry_max_s: float = 5.0,
+                 journal: Optional[BufferJournalPort] = None):
         self._cmd = commands
         self._s = settings or GeneratorSettingsDTO()
         self.buffer_limit = buffer_limit
         self._retry_max_s = retry_max_s
+        self._journal = journal
+        self._journal_failed = False
         self.on_event: EventSink = lambda level, msg: None
 
         self._queue: Deque[_Batch] = deque()
@@ -231,6 +238,7 @@ class FakeGeneratorAdapter(GeneratorControlPort):
 
     async def run(self) -> None:
         self._ensure_events()
+        self.restore()
         mod_task = asyncio.create_task(self._modifier_loop())
         try:
             await self._producer_loop()
@@ -238,6 +246,49 @@ class FakeGeneratorAdapter(GeneratorControlPort):
             mod_task.cancel()
             for t in self._writers.values():
                 t.cancel()
+
+    # ---------- Копія буфера на диску ----------
+    def restore(self) -> None:
+        """Повертає в буфер пачки, які попередній запуск не встиг записати в БД."""
+        if self._journal is None:
+            return
+        n = 0
+        try:
+            saved = self._journal.load()
+        except OSError as e:
+            self.on_event("warn", f"Не вдалося прочитати буфер із диска: {e}")
+            return
+        for key, rows in saved:
+            self._queue.append(_Batch(rows, key, restored=True))
+            n += len(rows)
+        if n:
+            self._queued_rows += n
+            self.generated += n
+            self.on_event("ok", f"Після перезапуску з диска повернуто {n} незаписаних рядків — дописуються")
+            self._work.set()
+
+    def _persist(self, batch: _Batch, rows: List[MissionDTO]) -> None:
+        if self._journal is None:
+            return
+        try:
+            if batch.key is None:
+                batch.key = self._journal.new_key()
+                rows = batch.rows
+            self._journal.append(batch.key, rows)
+            self._journal_failed = False
+        except OSError as e:   # напр. диск заповнений: пишемо далі, але попереджаємо
+            if not self._journal_failed:
+                self._journal_failed = True
+                self.on_event("warn", f"Буфер не зберігається на диск ({e}) — падіння застосунку "
+                                      f"призведе до втрати незаписаних рядків")
+
+    def _forget(self, batch: _Batch) -> None:
+        if self._journal is None or batch.key is None:
+            return
+        try:
+            self._journal.remove(batch.key)
+        except OSError as e:   # файл лишиться й буде повторений після перезапуску — без дублікатів
+            log.warning("Не вдалося видалити копію пачки %s: %s", batch.key, e)
 
     def _sync_writers(self) -> None:
         for i in range(self._s.writers):
@@ -286,16 +337,20 @@ class FakeGeneratorAdapter(GeneratorControlPort):
 
     def _enqueue(self, n: int, batch_size: int) -> None:
         # Дозаповнюємо останню пачку, якщо записувачі її ще не взяли (менше дрібних пачок)
-        if self._queue and len(self._queue[-1].rows) < batch_size and self._queue[-1].attempts == 0:
+        if self._queue and len(self._queue[-1].rows) < batch_size and not self._queue[-1].restored:
             last = self._queue[-1]
             add = min(n, batch_size - len(last.rows))
-            last.rows.extend(self._random_rows(add))
+            rows = self._random_rows(add)
+            last.rows.extend(rows)
+            self._persist(last, rows)
             self._queued_rows += add
             self.generated += add
             n -= add
         while n > 0:
             k = min(n, batch_size)
-            self._queue.append(_Batch(self._random_rows(k)))
+            batch = _Batch(self._random_rows(k))
+            self._persist(batch, batch.rows)
+            self._queue.append(batch)
             self._queued_rows += k
             self.generated += k
             n -= k
@@ -331,8 +386,9 @@ class FakeGeneratorAdapter(GeneratorControlPort):
             await self._gate.wait()
             self._active += 1
             try:
-                timing = await self._cmd.ingest(batch.rows, idempotent=batch.attempts > 0,
-                                                index=self._s.index_search)
+                timing = await self._cmd.ingest(batch.rows,
+                                                idempotent=batch.attempts > 0 or batch.restored,
+                                                index=self._s.index_search, restored=batch.restored)
             except Exception as e:  # noqa: BLE001 — будь-яка помилка БД: повторюємо ту саму пачку
                 error: Optional[Exception] = e
             else:
@@ -361,6 +417,7 @@ class FakeGeneratorAdapter(GeneratorControlPort):
 
     def _on_success(self, idx: int, batch: _Batch, timing) -> None:
         n = len(batch.rows)
+        self._forget(batch)
         self.inserted += n
         self._ids.add([m.id for m in batch.rows])
         self.sql_ms_sum += timing.sql_ms

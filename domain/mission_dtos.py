@@ -227,6 +227,13 @@ class RecentQueryDTO(BaseModel):
     at: str  # ISO-час
 
 
+class SearchSyncStatusDTO(BaseModel):
+    """Наскільки пошуковий індекс відстає від БД (application/search_sync.py)."""
+    pending: int            # місій чекає доіндексації
+    full: bool              # потрібна повна перебудова індексу
+    rebuilding: bool        # вона триває зараз
+
+
 # ---- П. 13: шардінг ----
 class ShardInfoDTO(BaseModel):
     shard_id: int

@@ -85,6 +85,10 @@ class MissionRepositoryPort(ABC):
     async def find_by_id(self, mission_id: str) -> Optional[MissionDTO]: ...
 
     @abstractmethod
+    async def find_by_ids(self, ids: List[str]) -> List[MissionDTO]:
+        """Наявні місії з переліку (відсутні id просто пропускаються)."""
+
+    @abstractmethod
     async def find_by_filters(self, flt: MissionFilter) -> List[MissionDTO]: ...
 
     @abstractmethod
@@ -96,9 +100,10 @@ class MissionRepositoryPort(ABC):
 
     # ---- Навантажувальне тестування, модифікації, видалення ----
     @abstractmethod
-    async def insert_bulk(self, missions: List[MissionDTO], idempotent: bool = False) -> None:
+    async def insert_bulk(self, missions: List[MissionDTO], idempotent: bool = False) -> int:
         """Швидкий масовий запис (у PostgreSQL — COPY). idempotent=True — повтор пачки після
-        збою: рядки, що вже є (той самий id), пропускаються (ON CONFLICT DO NOTHING)."""
+        збою: рядки, що вже є (той самий id), пропускаються (ON CONFLICT DO NOTHING).
+        Повертає кількість справді доданих рядків."""
 
     @abstractmethod
     async def update_status(self, ids: List[str], status: str) -> int: ...
@@ -300,6 +305,60 @@ class BenchmarkStorePort(ABC):
 
     @abstractmethod
     async def delete(self, run_id: str) -> bool: ...
+
+
+# ---- Відмовостійкість: стан, що переживає падіння застосунку ----
+class BufferJournalPort(ABC):
+    """Копія буфера генератора на диску: пачка лежить тут, доки БД не підтвердить запис."""
+
+    @abstractmethod
+    def new_key(self) -> str: ...
+
+    @abstractmethod
+    def append(self, key: str, rows: List[MissionDTO]) -> None: ...
+
+    @abstractmethod
+    def remove(self, key: str) -> None: ...
+
+    @abstractmethod
+    def load(self) -> List[Tuple[str, List[MissionDTO]]]:
+        """Незаписані пачки з попереднього запуску, від найстарішої."""
+
+
+class SearchBacklogPort(ABC):
+    """Черга id, які треба доіндексувати (див. application/search_sync.py)."""
+
+    @abstractmethod
+    def load(self) -> Tuple[List[str], bool]:
+        """(id, чи потрібна повна перебудова індексу)"""
+
+    @abstractmethod
+    def add(self, ids: List[str]) -> None: ...
+
+    @abstractmethod
+    def replace(self, ids: List[str], full: bool) -> None: ...
+
+
+class RowStorePort(ABC):
+    """Таблиця місій «як є»: рядок — словник з усіма колонками, разом із created_at (з часовим
+    поясом UTC), щоб копія нічого не губила, а рядки з різних СУБД можна було порівняти."""
+
+    @abstractmethod
+    async def prepare(self) -> None:
+        """Створити таблицю, якщо її немає."""
+
+    @abstractmethod
+    async def count(self) -> int: ...
+
+    @abstractmethod
+    def read_batches(self, batch_size: int) -> AsyncIterator[List[Dict[str, Any]]]: ...
+
+    @abstractmethod
+    async def write_rows(self, rows: List[Dict[str, Any]]) -> None:
+        """Записати пачку цілком або не записати нічого; рядки з наявним id пропускаються."""
+
+    @abstractmethod
+    async def fetch_rows(self, ids: List[str]) -> List[Dict[str, Any]]: ...
 
 
 # ---- Вхідні порти навантажувального тестування ----

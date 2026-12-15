@@ -7,6 +7,7 @@ name: infospace-remote-worker
 services:
   citus-worker-remote:
     image: citusdata/citus:12.1
+    restart: unless-stopped
     environment:
       POSTGRES_USER: space
       # Вхід лише за паролем (не trust): порт відкритий у локальну мережу.

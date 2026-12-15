@@ -8,6 +8,8 @@
   CITUS_SINGLE_NODE=1 -> Citus без воркерів: шарди на координаторі (порівняння «1 вузол vs 3»)
   TOPOLOGY_NAME  -> підпис топології в результатах замірів (напр. "3 воркери")
   BENCHMARK_FILE -> файл результатів замірів (спільний для всіх топологій)  інакше — у пам'яті
+  SPOOL_DIR      -> тека для стану, що переживає падіння застосунку: копія буфера генератора і черга
+                    доіндексації (docs/resilience.md)                  інакше — лише в пам'яті
   GENERATOR_RATE, GENERATOR_BUFFER -> початкова швидкість генератора і розмір буфера (рядків)
 """
 import asyncio
@@ -23,7 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from adapters.inbound.rest_api import (
     BenchmarkRestController, DataAdminRestController, GeneratorControlRestController,
     MetricsRestController, MissionQueryRestController, MissionRestController,
-    MissionSearchRestController, ResilienceRestController, ShardingRestController,
+    MissionSearchRestController, ResilienceRestController, SearchSyncRestController, ShardingRestController,
 )
 from adapters.outbound.benchmark_store import make_store
 from adapters.outbound.fake_generator import FakeGeneratorAdapter
@@ -32,6 +34,7 @@ from adapters.outbound.in_memory_mission_repository import (
     InMemoryRecommendationCache, InMemorySearchCache,
 )
 from adapters.outbound.seed_data import seed_requests
+from adapters.outbound.state_files import FileBufferJournal, FileSearchBacklog, InMemorySearchBacklog
 from application.benchmark_service import BenchmarkService
 from application.data_admin_service import DataAdminService
 from application.load_metrics import MetricsRecorder
@@ -41,6 +44,7 @@ from application.mission_services import (
     MissionCommandService, MissionQueryService, MissionSearchService, RecommendationService,
 )
 from application.resilience_service import ResilienceService
+from application.search_sync import SearchSync
 from application.write_ledger import WriteLedger
 from domain.mission_dtos import GeneratorSettingsDTO
 
@@ -66,13 +70,16 @@ async def _retry(name: str, fn: Callable, attempts: int = 30, delay: float = 2.0
 
 def create_app(run_generator: bool = True, database_url: Optional[str] = None,
                es_url: Optional[str] = None, redis_url: Optional[str] = None,
-               citus_workers: Optional[str] = None, benchmark_file: Optional[str] = None) -> FastAPI:
+               citus_workers: Optional[str] = None, benchmark_file: Optional[str] = None,
+               spool_dir: Optional[str] = None) -> FastAPI:
     database_url = database_url or os.getenv("DATABASE_URL")
     es_url = es_url or os.getenv("ES_URL")
     redis_url = redis_url or os.getenv("REDIS_URL")
     citus_workers = citus_workers or os.getenv("CITUS_WORKERS")
     single_node = os.getenv("CITUS_SINGLE_NODE", "") in ("1", "true", "yes")
     benchmark_file = benchmark_file if benchmark_file is not None else os.getenv("BENCHMARK_FILE", "")
+
+    spool_dir = spool_dir if spool_dir is not None else os.getenv("SPOOL_DIR", "")
 
     startup: List[Callable] = []
     shutdown: List[Callable] = []
@@ -110,7 +117,15 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
     if es_url:
         from adapters.outbound.elasticsearch_adapter import ElasticsearchMissionSearchAdapter
         search = ElasticsearchMissionSearchAdapter(es_url)
-        startup.append(lambda: _retry("Elasticsearch", search.init_index))
+
+        async def init_search() -> None:
+            try:
+                await _retry("Elasticsearch", search.init_index, attempts=10)
+            except Exception as e:  # noqa: BLE001 — без пошуку система корисна, тож стартуємо
+                log.warning("Elasticsearch недоступний (%s) — стартуємо без пошуку, індекс наздожене пізніше",
+                            type(e).__name__)
+
+        startup.append(init_search)
         shutdown.append(search.close)
     else:
         search = InMemoryMissionSearch()
@@ -132,44 +147,54 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
         recent = InMemoryRecentQueries()
 
     ledger = WriteLedger()
-    commands = MissionCommandService(repo, search, ledger)
+    sync = SearchSync(repo, search, FileSearchBacklog(f"{spool_dir}/search_backlog.txt") if spool_dir
+                      else InMemorySearchBacklog())
+    commands = MissionCommandService(repo, search, ledger, sync)
     generator = FakeGeneratorAdapter(
         commands, GeneratorSettingsDTO(docs_per_second=int(os.getenv("GENERATOR_RATE", "100"))),
-        buffer_limit=int(os.getenv("GENERATOR_BUFFER", "100000")))
+        buffer_limit=int(os.getenv("GENERATOR_BUFFER", "100000")),
+        journal=FileBufferJournal(f"{spool_dir}/buffer") if spool_dir else None)
     recorder = MetricsRecorder(repo, generator, ledger)
     resilience = ResilienceService(repo, ledger, generator, health, shards)
     generator.on_event = resilience.log_event
+    sync.on_event = resilience.log_event
     benchmarks = BenchmarkService(generator, recorder, ledger, make_store(benchmark_file), health, topology)
-    admin = DataAdminService(repo, search, search_cache, rec_cache, ledger, generator)
+    admin = DataAdminService(repo, search, search_cache, rec_cache, ledger, generator, sync)
 
-    async def reindex_if_needed() -> None:
-        """Новий індекс (missions-v2) порожній, а SQL — ні: переносимо дані в Elasticsearch."""
-        if await search.count() == 0 and await repo.count() > 0:
-            n = 0
-            async for batch in repo.iter_batches(1000):
-                await search.index_many(batch)
-                n += len(batch)
-            log.info("Переіндексовано %d місій у пошуковий індекс", n)
+    async def seed_if_empty() -> bool:
+        """False — БД зараз не може порахувати рядки (напр. недоступний воркер)."""
+        try:
+            if await repo.count() == 0:
+                await commands.create_missions(seed_requests())
+                sync.check_empty = False   # щойно проіндексовано; Elasticsearch покаже це за ~1 с
+            return True
+        except Exception as e:  # noqa: BLE001
+            log.warning("Дані поки недоступні (%s) — застосунок працює, спробуємо ще раз", type(e).__name__)
+            return False
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         for step in startup:
             await step()
-        if await repo.count() == 0:
-            await commands.create_missions(seed_requests())
-        else:
-            await reindex_if_needed()
+        seeded = await seed_if_empty()
+
         async def initial_count() -> None:
             # Точна кількість рядків — база для лічильника (application/write_ledger.py). На великій
             # таблиці count(*) триває хвилини, тож рахуємо у фоні: застосунок і генератор уже працюють,
             # а шапка показує «рахується…», доки не з'явиться точне число
-            try:
-                await recorder.recount()
-            except Exception as e:  # noqa: BLE001
-                log.warning("Початковий count(*) не вдався (%s) — натисніть «Перерахувати»", e)
+            ready = seeded
+            while True:
+                try:
+                    ready = ready or await seed_if_empty()
+                    if ready:
+                        await recorder.recount()
+                        return
+                except Exception as e:  # noqa: BLE001
+                    log.warning("Початковий count(*) не вдався (%s) — повторимо за 10 с", e)
+                await asyncio.sleep(10)
 
         tasks = [asyncio.create_task(recorder.run()), asyncio.create_task(resilience.run()),
-                 asyncio.create_task(initial_count())]
+                 asyncio.create_task(initial_count()), asyncio.create_task(sync.run())]
         if run_generator:
             tasks.append(asyncio.create_task(generator.run()))
         yield
@@ -185,6 +210,7 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
         RecommendationService(repo, search, rec_cache)).router)
     if shards is not None:
         app.include_router(ShardingRestController(ShardingService(shards), MapReduceService(shards)).router)
+    app.include_router(SearchSyncRestController(sync).router)
     app.include_router(MissionQueryRestController(MissionQueryService(repo)).router)
     app.include_router(MissionRestController(commands).router)
     app.include_router(GeneratorControlRestController(generator, locked=benchmarks.is_running).router)

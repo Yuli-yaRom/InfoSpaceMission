@@ -28,10 +28,10 @@ def _chunks(items: list, size: int):
         yield items[i:i + size]
 
 
-def _values_insert(rows: int) -> str:
-    n = len(COLUMNS)
+def _values_insert(rows: int, columns=COLUMNS) -> str:
+    n = len(columns)
     values = ",".join("(" + ",".join(f"${r * n + c + 1}" for c in range(n)) + ")" for r in range(rows))
-    return (f"INSERT INTO missions ({', '.join(COLUMNS)}) VALUES {values} "
+    return (f"INSERT INTO missions ({', '.join(columns)}) VALUES {values} "
             f"ON CONFLICT (id) DO NOTHING")
 
 log = logging.getLogger(__name__)
@@ -96,9 +96,14 @@ class SqlMissionRepository(MissionRepositoryPort):
         async with self._engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
             if conn.dialect.name == "postgresql":
-                # Міграція для бази, створеної до появи created_at (Citus поширює ALTER на всі шарди)
-                await conn.execute(text("ALTER TABLE missions ADD COLUMN IF NOT EXISTS "
-                                        "created_at timestamptz NOT NULL DEFAULT now()"))
+                # Міграція для бази, створеної до появи created_at. Спершу перевіряємо, чи вона потрібна:
+                # Citus поширює ALTER на всі шарди, тож навіть зайвий ALTER не виконався б без одного воркера
+                has_column = (await conn.execute(text(
+                    "SELECT count(*) FROM pg_attribute WHERE attrelid = 'missions'::regclass "
+                    "AND attname = 'created_at' AND NOT attisdropped"))).scalar_one()
+                if not has_column:
+                    await conn.execute(text("ALTER TABLE missions ADD COLUMN "
+                                            "created_at timestamptz NOT NULL DEFAULT now()"))
 
     async def close(self) -> None:
         if self._pg_pool is not None:
@@ -148,6 +153,12 @@ class SqlMissionRepository(MissionRepositoryPort):
             row = await s.get(MissionRow, mission_id)
             return row.to_dto() if row else None
 
+    async def find_by_ids(self, ids: List[str]) -> List[MissionDTO]:
+        if not ids:
+            return []
+        async with self._session() as s:
+            return [r.to_dto() for r in (await s.scalars(select(MissionRow).where(MissionRow.id.in_(ids)))).all()]
+
     async def find_by_filters(self, flt: MissionFilter) -> List[MissionDTO]:
         stmt = (self._where(select(MissionRow), flt)
                 .order_by(MissionRow.launch_year.desc(), MissionRow.name, MissionRow.id)
@@ -173,12 +184,11 @@ class SqlMissionRepository(MissionRepositoryPort):
             yield [r.to_dto() for r in rows]
 
     # ---------- Масовий запис і модифікації (навантажувальне тестування) ----------
-    async def insert_bulk(self, missions: List[MissionDTO], idempotent: bool = False) -> None:
+    async def insert_bulk(self, missions: List[MissionDTO], idempotent: bool = False) -> int:
         if not missions:
-            return
+            return 0
         if not self._is_pg:
-            await self._insert_core(missions, idempotent)
-            return
+            return await self._insert_core(missions, idempotent)
         pool = await self._pg()
         async with pool.acquire() as conn:
             if idempotent:
@@ -187,18 +197,22 @@ class SqlMissionRepository(MissionRepositoryPort):
                 # кожен рядок у свій шард. (INSERT … SELECT FROM unnest($1::text[], …) з параметрами
                 # Citus 12.1 виконує некоректно — вставляє 1 рядок замість пачки; перевірено на кластері.)
                 # Не більше ~3000 рядків на запит: ліміт PostgreSQL — 32767 параметрів
+                added = 0
                 async with conn.transaction():
                     for chunk in _chunks(missions, _MAX_PARAMS // len(COLUMNS)):
-                        await conn.execute(_values_insert(len(chunk)),
-                                           *[getattr(m, c) for m in chunk for c in COLUMNS])
+                        status = await conn.execute(_values_insert(len(chunk)),
+                                                    *[getattr(m, c) for m in chunk for c in COLUMNS])
+                        added += int(status.split()[-1])   # "INSERT 0 <кількість доданих>"
+                return added
             else:
                 # COPY — найшвидший спосіб запису в PostgreSQL; координатор Citus розкладає
                 # рядки по шардах за хешем id. Пачка атомарна: або вся, або нічого
                 await conn.copy_records_to_table(
                     "missions", columns=list(COLUMNS),
                     records=[tuple(getattr(m, c) for c in COLUMNS) for m in missions])
+                return len(missions)
 
-    async def _insert_core(self, missions: List[MissionDTO], idempotent: bool) -> None:
+    async def _insert_core(self, missions: List[MissionDTO], idempotent: bool) -> int:
         if self._engine.dialect.name == "sqlite":
             from sqlalchemy.dialects.sqlite import insert as dialect_insert
         else:
@@ -207,7 +221,7 @@ class SqlMissionRepository(MissionRepositoryPort):
         if idempotent:
             stmt = stmt.on_conflict_do_nothing(index_elements=["id"])
         async with self._engine.begin() as conn:
-            await conn.execute(stmt, [m.model_dump(include=set(COLUMNS)) for m in missions])
+            return (await conn.execute(stmt, [m.model_dump(include=set(COLUMNS)) for m in missions])).rowcount
 
     async def update_status(self, ids: List[str], status: str) -> int:
         if not ids:

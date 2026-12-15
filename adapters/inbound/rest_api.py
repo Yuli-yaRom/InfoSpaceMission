@@ -8,19 +8,24 @@ from application.mission_ports import (
     MapReduceUseCase, MetricsUseCase, MissionCommandUseCase, MissionQueryUseCase,
     MissionSearchUseCase, ResilienceUseCase, ShardingUseCase,
 )
+from application.search_sync import SearchSync
 from domain.dtos import RecommendationDTO
 from domain.mission_dtos import (
     BenchmarkRunDTO, BenchmarkStartRequest, ClusterEventDTO, DeleteResultDTO, ExplainDTO,
     GeneratorSettingsPatch, GeneratorStatusDTO, MapReduceResultDTO, MetricSampleDTO,
     MissionCreateRequest, MissionDTO, MissionFilter, MissionPageDTO, NodeHealthDTO,
     RecentQueryDTO, ResilienceCheckDTO, ResilienceSnapshotDTO, SearchResultDTO,
-    ShardDistributionDTO, StatsDTO, VacuumResultDTO,
+    ShardDistributionDTO, StatsDTO, VacuumResultDTO, SearchSyncStatusDTO,
 )
 
 
 def _db_unavailable(e: Exception) -> HTTPException:
     """Запит до БД під час відмови вузла: 503 з причиною замість 500 без пояснень."""
     return HTTPException(status_code=503, detail=f"БД недоступна: {type(e).__name__}: {str(e)[:300]}")
+
+
+def _search_unavailable(e: Exception) -> HTTPException:
+    return HTTPException(status_code=503, detail=f"Пошук тимчасово недоступний: {type(e).__name__}")
 
 
 class MissionQueryRestController:
@@ -88,7 +93,10 @@ class MissionSearchRestController:
     ) -> SearchResultDTO:
         flt = MissionFilter(body=body, type=type, status=status, year_from=year_from,
                             year_to=year_to, limit=limit, offset=offset)
-        return await self._search.search(q, flt)
+        try:
+            return await self._search.search(q, flt)
+        except Exception as e:  # noqa: BLE001
+            raise _search_unavailable(e)
 
     async def recent(self, limit: int = Query(20, ge=1, le=50)) -> List[RecentQueryDTO]:
         return await self._search.recent(limit)
@@ -98,6 +106,26 @@ class MissionSearchRestController:
             return await self._recs.recommend(mission_id, limit)
         except KeyError:
             raise HTTPException(status_code=404, detail="Місію не знайдено")
+        except Exception as e:  # noqa: BLE001
+            raise _search_unavailable(e)
+
+
+class SearchSyncRestController:
+    """Доіндексація після збою Elasticsearch: скільки місій чекає, і повна перебудова на вимогу."""
+
+    def __init__(self, sync: SearchSync):
+        self._sync = sync
+        self.router = APIRouter(prefix="/api")
+        self.router.add_api_route("/search/sync", self.status, methods=["GET"], response_model=SearchSyncStatusDTO)
+        self.router.add_api_route("/search/reindex", self.reindex, methods=["POST"], status_code=202,
+                                  response_model=SearchSyncStatusDTO)
+
+    async def status(self) -> SearchSyncStatusDTO:
+        return self._sync.status()
+
+    async def reindex(self) -> SearchSyncStatusDTO:
+        self._sync.mark_full()
+        return self._sync.status()
 
 
 class MissionRestController:
@@ -110,7 +138,10 @@ class MissionRestController:
                                   response_model=MissionDTO, status_code=201)
 
     async def create_mission(self, request: MissionCreateRequest) -> MissionDTO:
-        return await self._uc.create_mission(request)
+        try:
+            return await self._uc.create_mission(request)
+        except Exception as e:  # noqa: BLE001
+            raise _db_unavailable(e)
 
 
 class GeneratorControlRestController:
