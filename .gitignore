@@ -7,3 +7,5 @@ env/
 .pytest_cache/
 .env
 logs/
+backups/
+spool/

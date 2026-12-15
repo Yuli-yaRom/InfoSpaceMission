@@ -43,15 +43,24 @@ class ElasticsearchMissionSearchAdapter(MissionSearchPort):
     def __init__(self, url: str = "http://localhost:9200", index: str = INDEX, client: Any = None):
         self._es = client or AsyncElasticsearch(url)
         self._index = index
+        self._ready = False   # індекс із нашим маппінгом існує
 
     async def init_index(self) -> None:
         if not await self._es.indices.exists(index=self._index):
             await self._es.indices.create(index=self._index, mappings=_MAPPING, settings=_SETTINGS)
+        self._ready = True
+
+    async def _ensure_index(self) -> None:
+        """Якщо на старті Elasticsearch не відповідав, індекс створюється перед першим записом: інакше
+        Elasticsearch створив би його сам, без english-аналізатора."""
+        if not self._ready:
+            await self.init_index()
 
     async def close(self) -> None:
         await self._es.close()
 
     async def index_many(self, missions: List[MissionDTO]) -> None:
+        await self._ensure_index()
         actions = ({"_index": self._index, "_id": m.id,
                     "_source": m.model_dump(exclude={"id"})} for m in missions)
         # Без примусового refresh: документи з'являються в пошуку протягом ~1 с (refresh_interval),
@@ -59,6 +68,7 @@ class ElasticsearchMissionSearchAdapter(MissionSearchPort):
         await async_bulk(self._es, actions)
 
     async def count(self) -> int:
+        await self._ensure_index()
         return int((await self._es.count(index=self._index))["count"])
 
     @staticmethod
@@ -138,5 +148,6 @@ class ElasticsearchMissionSearchAdapter(MissionSearchPort):
         return f"Elasticsearch: видалення виконується у фоні (задача {res.get('task')})"
 
     async def clear(self) -> None:
+        self._ready = False
         await self._es.indices.delete(index=self._index, ignore_unavailable=True)
         await self.init_index()

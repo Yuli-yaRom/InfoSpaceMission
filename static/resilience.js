@@ -41,6 +41,8 @@
       add(fmt(st.inserted), 'записано в БД');
       add(fmt(st.pending), 'у буфері (чекає запису)');
       add(fmt(st.failed_attempts), 'невдалих спроб');
+      const sync = await (await fetch('/api/search/sync')).json();
+      add(sync.full ? (sync.rebuilding ? 'перебудова' : 'чекає') : fmt(sync.pending), 'доіндексація пошуку');
     } catch (_) {}
   }
 

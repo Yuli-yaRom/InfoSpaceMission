@@ -10,6 +10,7 @@ from application.mission_ports import (
     RecentQueriesPort, RecommendationCachePort, SearchCachePort,
 )
 from application.search_normalization import active_filters, cache_key
+from application.search_sync import SearchSync
 from application.write_ledger import WriteLedger
 from domain.dtos import RecommendationDTO
 from domain.mission_dtos import (
@@ -51,10 +52,11 @@ class MissionCommandService(MissionCommandUseCase):
     Кожна вставка й видалення враховується в WriteLedger (див. application/write_ledger.py)."""
 
     def __init__(self, repository: MissionRepositoryPort, search: MissionSearchPort,
-                 ledger: Optional[WriteLedger] = None):
+                 ledger: Optional[WriteLedger] = None, sync: Optional[SearchSync] = None):
         self._repo = repository
         self._search = search
         self.ledger = ledger or WriteLedger()
+        self._sync = sync
         self.es_failures = 0
 
     async def create_mission(self, request: MissionCreateRequest) -> MissionDTO:
@@ -72,20 +74,30 @@ class MissionCommandService(MissionCommandUseCase):
     async def _index(self, missions: List[MissionDTO]) -> None:
         try:
             await self._search.index_many(missions)
-        except Exception:
-            # SQL уже містить дані; пошуковий індекс можна переіндексувати пізніше
-            self.es_failures += 1
-            log.exception("Не вдалося проіндексувати %d місій в Elasticsearch", len(missions))
+        except Exception as e:  # noqa: BLE001 — SQL уже містить дані; індекс наздожене пізніше
+            self._search_failed(e, [m.id for m in missions])
+
+    def _search_failed(self, e: Exception, ids: Optional[List[str]] = None) -> None:
+        """ids=None — невідомо, які саме рядки не оновились: індекс перебудується повністю."""
+        self.es_failures += 1
+        log.warning("Elasticsearch не прийняв зміни (%s) — доіндексуємо пізніше", type(e).__name__)
+        if self._sync is not None:
+            if ids is None:
+                self._sync.mark_full()
+            else:
+                self._sync.mark(ids)
 
     # ---- Генератор навантаження ----
     async def ingest(self, missions: List[MissionDTO], idempotent: bool = False,
-                     index: bool = True) -> BatchTiming:
+                     index: bool = True, restored: bool = False) -> BatchTiming:
         """Масовий запис пачки. Помилка БД прокидається — генератор повторить пачку;
-        помилка Elasticsearch лише рахується (дані вже в основному сховищі)."""
+        помилка Elasticsearch не зупиняє запис (рядки доіндексуються пізніше).
+        restored — пачка з буфера попереднього запуску: вона могла встигнути записатися до падіння,
+        тож у лічильник рядків ідуть лише справді додані."""
         start = time.perf_counter()
-        await self._repo.insert_bulk(missions, idempotent=idempotent)
+        added = await self._repo.insert_bulk(missions, idempotent=idempotent)
         sql_ms = (time.perf_counter() - start) * 1000
-        self.ledger.add_inserted(len(missions))
+        self.ledger.add_inserted(added if restored else len(missions))
         es_ms = None
         if index:
             start = time.perf_counter()
@@ -98,8 +110,8 @@ class MissionCommandService(MissionCommandUseCase):
         if index and n:
             try:
                 await self._search.update_status(ids, status)
-            except Exception:
-                self.es_failures += 1
+            except Exception as e:  # noqa: BLE001
+                self._search_failed(e, ids)
         return n
 
     async def update_status_by_filter(self, flt: MissionFilter, status: str, index: bool = True) -> int:
@@ -107,8 +119,8 @@ class MissionCommandService(MissionCommandUseCase):
         if index and n:
             try:
                 await self._search.update_status_by_filter(flt, status)
-            except Exception:
-                self.es_failures += 1
+            except Exception as e:  # noqa: BLE001
+                self._search_failed(e)
         return n
 
     async def delete_ids(self, ids: List[str], index: bool = True) -> int:
@@ -117,8 +129,8 @@ class MissionCommandService(MissionCommandUseCase):
         if index and n:
             try:
                 await self._search.delete_ids(ids)
-            except Exception:
-                self.es_failures += 1
+            except Exception as e:  # noqa: BLE001
+                self._search_failed(e, ids)
         return n
 
 

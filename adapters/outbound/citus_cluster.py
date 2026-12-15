@@ -37,7 +37,7 @@ class PgConn:
 
     async def connect(self) -> asyncpg.Connection:
         return await asyncpg.connect(host=self.host, port=self.port, user=self.user,
-                                     password=self.password, database=self.database)
+                                     password=self.password, database=self.database, timeout=10)
 
 
 def parse_workers(spec: str) -> List[Tuple[str, int]]:
@@ -56,10 +56,21 @@ async def setup_citus(coordinator: PgConn, coordinator_host: str, workers: List[
         if not await conn.fetchval("SELECT count(*) FROM pg_available_extensions WHERE name = 'citus'"):
             log.info("Citus недоступний — працюємо зі звичайною таблицею PostgreSQL")
             return False
-        await conn.execute("CREATE EXTENSION IF NOT EXISTS citus")
+        if not await conn.fetchval("SELECT count(*) FROM pg_extension WHERE extname = 'citus'"):
+            await conn.execute("CREATE EXTENSION IF NOT EXISTS citus")
 
         for host, port in workers:  # розширення має бути і на кожному воркері
-            wconn = await coordinator.with_host(host, port).connect()
+            try:
+                wconn = await coordinator.with_host(host, port).connect()
+            except Exception as e:  # noqa: BLE001
+                # Воркер, який уже в кластері, налаштований раніше: застосунок стартує і без нього,
+                # а моніторинг покаже вузол недоступним. Новий воркер без з'єднання додати неможливо
+                if await conn.fetchval("SELECT count(*) FROM pg_dist_node WHERE nodename = $1 AND nodeport = $2",
+                                       host, port):
+                    log.warning("Citus: воркер %s:%d недоступний (%s) — стартуємо без нього",
+                                host, port, type(e).__name__)
+                    continue
+                raise
             try:
                 await wconn.execute("CREATE EXTENSION IF NOT EXISTS citus")
             finally:

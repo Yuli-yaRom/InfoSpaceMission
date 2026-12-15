@@ -5,6 +5,7 @@
 
 x-citus-worker: &citus-worker
   image: citusdata/citus:12.1
+  restart: unless-stopped
   environment:
     POSTGRES_USER: space
     POSTGRES_PASSWORD: space
@@ -22,6 +23,7 @@ services:
   # 1. Координатор Citus — точка входу для застосунку, зберігає метадані кластера (pg_dist_*)
   citus-coordinator:
     image: citusdata/citus:12.1
+    restart: unless-stopped
     environment:
       POSTGRES_USER: space
       POSTGRES_PASSWORD: space
@@ -53,9 +55,12 @@ services:
   # 5. Пошуковий рушій (Elasticsearch): повнотекстовий пошук і схожі місії
   elasticsearch:
     image: elasticsearch:8.11.1
+    restart: unless-stopped
     environment:
       - discovery.type=single-node
       - xpack.security.enabled=false
+      # Індекс місій створює лише застосунок (зі своїм маппінгом), а не сам Elasticsearch при першому записі
+      - action.auto_create_index=-missions*,+*
       - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
     volumes:
       - esdata:/usr/share/elasticsearch/data
@@ -70,6 +75,7 @@ services:
   # 6. In-memory кеш (Redis): кеш пошуку й рекомендацій, список останніх запитів
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
     ports:
       - "6379:6379"
     volumes:
@@ -83,6 +89,7 @@ services:
   # 7. Головний додаток (FastAPI + UI на http://localhost:8000)
   app:
     build: .
+    restart: unless-stopped
     depends_on:
       citus-coordinator: { condition: service_healthy }
       citus-worker-1: { condition: service_healthy }
@@ -104,10 +111,13 @@ services:
       BENCHMARK_FILE: /app/logs/benchmarks.jsonl   # спільний із docker-compose.single.yml
       GENERATOR_RATE: "100"
       GENERATOR_BUFFER: "100000"
+      SPOOL_DIR: /app/spool   # незаписаний буфер і черга доіндексації (docs/resilience.md)
     ports:
       - "8000:8000"
     volumes:
       - ./logs:/app/logs
+      - ./backups:/app/backups   # резервні копії — на диску комп'ютера, а не в томі Docker
+      - app_spool:/app/spool
 
 volumes:
   citus_coordinator:
@@ -116,3 +126,4 @@ volumes:
   citus_worker3:
   esdata:
   redisdata:
+  app_spool:

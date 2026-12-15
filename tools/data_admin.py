@@ -9,6 +9,7 @@ Citus + Elasticsearch + скидання кешу Redis + облік у лічи
     docker compose exec app python -m tools.data_admin vacuum [--full]
     docker compose exec app python -m tools.data_admin generator --max | --rate 5000 | --pause
     docker compose exec app python -m tools.data_admin recount
+    docker compose exec app python -m tools.data_admin reindex   # перебудувати індекс Elasticsearch
 
 Напряму в БД (в обхід застосунку; лічильник рядків потім уточніть командою recount):
     docker compose exec citus-coordinator psql -U space -c "DELETE FROM missions WHERE celestial_body_id = 'mars'"
@@ -43,6 +44,7 @@ def main(argv=None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("stats", help="кількість рядків, розмір, стан генератора")
     sub.add_parser("recount", help="точний count(*)")
+    sub.add_parser("reindex", help="повністю перебудувати пошуковий індекс із БД (у фоні)")
     for name in ("preview", "delete"):
         sp = sub.add_parser(name, help="скільки рядків під фільтром" if name == "preview" else "часткове видалення")
         sp.add_argument("--body")
@@ -74,6 +76,9 @@ def main(argv=None) -> int:
             print(f"Рядків: {s['total_documents']:,}  ·  розмір: {_size(s['db_size_bytes'])}  ·  "
                   f"запис: {s['insert_rate']:.0f} р/с  ·  генератор: {s['generator_state']}  ·  "
                   f"у буфері: {s['pending']:,}".replace(",", " "))
+        elif a.cmd == "reindex":
+            call("POST", "/api/search/reindex")
+            print("Перебудову індексу поставлено в чергу. Стан — на вкладці «Відмовостійкість»")
         elif a.cmd == "preview":
             print(f"Під фільтр потрапляє {call('GET', '/api/data/preview', params=_filters(a))['rows']:,} рядків"
                   .replace(",", " "))

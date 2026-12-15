@@ -9,6 +9,7 @@ name: infospace-single
 services:
   citus-coordinator:
     image: citusdata/citus:12.1
+    restart: unless-stopped
     environment:
       POSTGRES_USER: space
       POSTGRES_PASSWORD: space
@@ -25,9 +26,12 @@ services:
 
   elasticsearch:
     image: elasticsearch:8.11.1
+    restart: unless-stopped
     environment:
       - discovery.type=single-node
       - xpack.security.enabled=false
+      # Індекс місій створює лише застосунок (зі своїм маппінгом), а не сам Elasticsearch при першому записі
+      - action.auto_create_index=-missions*,+*
       - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
     volumes:
       - esdata:/usr/share/elasticsearch/data
@@ -41,6 +45,7 @@ services:
 
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
     ports:
       - "6379:6379"
     healthcheck:
@@ -51,6 +56,7 @@ services:
 
   app:
     build: .
+    restart: unless-stopped
     depends_on:
       citus-coordinator: { condition: service_healthy }
       elasticsearch: { condition: service_healthy }
@@ -66,11 +72,15 @@ services:
       BENCHMARK_FILE: /app/logs/benchmarks.jsonl
       GENERATOR_RATE: "100"
       GENERATOR_BUFFER: "100000"
+      SPOOL_DIR: /app/spool   # незаписаний буфер і черга доіндексації (docs/resilience.md)
     ports:
       - "8000:8000"
     volumes:
       - ./logs:/app/logs
+      - ./backups:/app/backups   # резервні копії — на диску комп'ютера, а не в томі Docker
+      - app_spool:/app/spool
 
 volumes:
   citus_single:
   esdata:
+  app_spool:

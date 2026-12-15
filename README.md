@@ -3,7 +3,8 @@
 Інформаційна система про космічні місії (FastAPI, гексагональна архітектура).
 Топологія БД, ключ шардування, map-reduce, пошук і кеш — у [docs/db_topology.md](docs/db_topology.md).
 Навантажувальне тестування, видалення даних і відключення шарда без втрати даних — у
-[docs/load_testing.md](docs/load_testing.md); шард на іншому комп'ютері — [docs/multi_host.md](docs/multi_host.md).
+[docs/load_testing.md](docs/load_testing.md); шард на іншому комп'ютері — [docs/multi_host.md](docs/multi_host.md);
+відмови, гарантії й резервні копії — [docs/resilience.md](docs/resilience.md).
 
 ## Сховища
 
@@ -47,6 +48,7 @@ pytest
 | 1 вузол vs 3 воркери | `docker compose -f docker-compose.single.yml up --build` |
 | Часткове / повне видалення, VACUUM | «Навантаження» → «Видалення даних», `python -m tools.data_admin` |
 | Відключення шарда без втрати даних | вкладка «Відмовостійкість», `./scripts/outage_demo.sh citus-worker-2 60 2000` |
+| Резервна копія та відновлення | `python -m tools.backup create`, `check`, `restore` |
 | Бонус: UPDATE/DELETE під навантаженням | «Генератор» → «Бонус» |
 | Бонус: воркер на іншому комп'ютері | `docker-compose.remote-worker.yml`, «Шардінг» → «Ребалансувати шарди» |
 
@@ -56,6 +58,7 @@ pytest
 - `GET  /api/missions/{id}` — картка місії
 - `POST /api/missions` — створити місію
 - `GET  /api/search?q=...` (+ ті самі фільтри) — пошук з підсвічуванням, `cache: HIT|MISS`, `took_ms`
+- `GET  /api/search/sync`, `POST /api/search/reindex` — скільки місій чекає доіндексації; повна перебудова індексу
 - `GET  /api/search/recent?limit=20` — останні запити зі статусом «Знайдено» / «Пусто»
 - `GET  /api/missions/{id}/recommendations?limit=5` — схожі місії (Elasticsearch + Redis)
 - `GET  /api/sharding/distribution` — розподіл рядків по шардах і вузлах

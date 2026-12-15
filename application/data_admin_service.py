@@ -15,6 +15,7 @@ from application.mission_ports import (
     DataAdminUseCase, GeneratorControlPort, MissionRepositoryPort, MissionSearchPort,
     RecommendationCachePort, SearchCachePort,
 )
+from application.search_sync import SearchSync
 from application.write_ledger import WriteLedger
 from domain.mission_dtos import DeleteResultDTO, MissionFilter, VacuumResultDTO
 
@@ -32,13 +33,15 @@ def has_filter(flt: MissionFilter) -> bool:
 class DataAdminService(DataAdminUseCase):
     def __init__(self, repo: MissionRepositoryPort, search: MissionSearchPort,
                  search_cache: SearchCachePort, rec_cache: RecommendationCachePort,
-                 ledger: WriteLedger, generator: Optional[GeneratorControlPort] = None):
+                 ledger: WriteLedger, generator: Optional[GeneratorControlPort] = None,
+                 sync: Optional[SearchSync] = None):
         self._repo = repo
         self._search = search
         self._search_cache = search_cache
         self._rec_cache = rec_cache
         self._ledger = ledger
         self._gen = generator
+        self._sync = sync
 
     async def _size(self) -> Optional[int]:
         try:
@@ -67,6 +70,8 @@ class DataAdminService(DataAdminUseCase):
                 await self._search.delete_ids([mission_id])
             except Exception:  # noqa: BLE001
                 log.warning("Не вдалося видалити %s з Elasticsearch", mission_id)
+                if self._sync is not None:
+                    self._sync.mark([mission_id])
         return DeleteResultDTO(scope="id", deleted_rows=n, took_ms=_ms(start),
                                caches_cleared=await self._clear_caches() if n else 0)
 
@@ -82,7 +87,9 @@ class DataAdminService(DataAdminUseCase):
         try:
             note = await self._search.delete_by_filter(flt)
         except Exception as e:  # noqa: BLE001
-            note = f"Elasticsearch: не вдалося ({type(e).__name__}) — пошук може показувати видалені місії"
+            note = f"Elasticsearch: не вдалося ({type(e).__name__}) — пошук може показувати видалені місії, доки не перебудується"
+            if self._sync is not None:
+                self._sync.mark_full()
         log.info("Часткове видалення %s: %d рядків за %.0f мс", flt.model_dump(exclude_none=True), n, took)
         return DeleteResultDTO(scope="filter", deleted_rows=n, took_ms=took, search_note=note,
                                caches_cleared=await self._clear_caches(), size_before=size_before,
@@ -106,7 +113,9 @@ class DataAdminService(DataAdminUseCase):
             await self._search.clear()
             note = "Elasticsearch: індекс перестворено"
         except Exception as e:  # noqa: BLE001
-            note = f"Elasticsearch: не вдалося очистити ({type(e).__name__})"
+            note = f"Elasticsearch: не вдалося очистити ({type(e).__name__}), перебудується пізніше"
+            if self._sync is not None:
+                self._sync.mark_full()
         log.info("Повне видалення: ~%d рядків за %.0f мс", before, took)
         return DeleteResultDTO(scope="all", deleted_rows=before, took_ms=took, search_note=note,
                                caches_cleared=await self._clear_caches(), size_before=size_before,
