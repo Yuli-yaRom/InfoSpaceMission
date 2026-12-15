@@ -4,7 +4,8 @@
 Топологія БД, ключ шардування, map-reduce, пошук і кеш — у [docs/db_topology.md](docs/db_topology.md).
 Навантажувальне тестування, видалення даних і відключення шарда без втрати даних — у
 [docs/load_testing.md](docs/load_testing.md); шард на іншому комп'ютері — [docs/multi_host.md](docs/multi_host.md);
-відмови, гарантії й резервні копії — [docs/resilience.md](docs/resilience.md).
+відмови, гарантії й резервні копії — [docs/resilience.md](docs/resilience.md);
+перенесення в іншу БД або на інший сервер — [docs/migration.md](docs/migration.md).
 
 ## Сховища
 
@@ -51,6 +52,7 @@ pytest
 | Резервна копія та відновлення | `python -m tools.backup create`, `check`, `restore` |
 | Бонус: UPDATE/DELETE під навантаженням | «Генератор» → «Бонус» |
 | Бонус: воркер на іншому комп'ютері | `docker-compose.remote-worker.yml`, «Шардінг» → «Ребалансувати шарди» |
+| Міграція в іншу БД / на інший сервер | `python -m tools.migrate --target <адреса>` |
 
 ## API
 

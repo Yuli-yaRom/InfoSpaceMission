@@ -98,11 +98,12 @@ services:
       elasticsearch: { condition: service_healthy }
       redis: { condition: service_healthy }
     environment:
-      DATABASE_URL: postgresql+asyncpg://space:space@citus-coordinator:5432/space
+      # DATABASE_URL і CITUS_WORKERS можна перевизначити у файлі .env — інша БД чи сервер (docs/migration.md)
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://space:space@citus-coordinator:5432/space}
       CITUS_COORDINATOR_HOST: citus-coordinator
       # REMOTE_WORKERS — воркери на інших комп'ютерах (бонус), напр. REMOTE_WORKERS=,192.168.1.50:5433
       # (див. docs/multi_host.md); без змінної — лише 3 локальні воркери
-      CITUS_WORKERS: citus-worker-1:5432,citus-worker-2:5432,citus-worker-3:5432${REMOTE_WORKERS:-}
+      CITUS_WORKERS: ${CITUS_WORKERS-citus-worker-1:5432,citus-worker-2:5432,citus-worker-3:5432}${REMOTE_WORKERS:-}
       ES_URL: http://elasticsearch:9200
       REDIS_URL: redis://redis:6379/0
       SEARCH_CACHE_TTL: "300"
