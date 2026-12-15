@@ -4,7 +4,7 @@ from typing import Any, AsyncContextManager, AsyncIterator, Dict, List, Optional
 from domain.dtos import RecommendationDTO
 from domain.mission_dtos import (
     BenchmarkRunDTO, BenchmarkStartRequest, ClusterEventDTO, DeleteResultDTO, ExplainDTO,
-    GeneratorSettingsDTO, GeneratorSettingsPatch, GeneratorStatusDTO, MapReduceResultDTO,
+    GeneratorSettingsDTO, GeneratorSettingsPatch, GeneratorStatusDTO, MapReduceResultDTO, MissionDetailsDTO,
     MetricSampleDTO, MissionCreateRequest, MissionDTO, MissionFilter, MissionPageDTO,
     NodeHealthDTO, RecentQueryDTO, ResilienceCheckDTO, ResilienceSnapshotDTO, SearchPageDTO,
     SearchResultDTO, ShardDistributionDTO, StatsDTO, VacuumResultDTO,
@@ -18,6 +18,9 @@ class MissionQueryUseCase(ABC):
 
     @abstractmethod
     async def get_mission(self, mission_id: str) -> Optional[MissionDTO]: ...
+
+    @abstractmethod
+    async def get_details(self, mission_id: str) -> Optional[MissionDetailsDTO]: ...
 
     @abstractmethod
     async def get_stats(self) -> StatsDTO: ...
@@ -83,6 +86,10 @@ class MissionRepositoryPort(ABC):
 
     @abstractmethod
     async def find_by_id(self, mission_id: str) -> Optional[MissionDTO]: ...
+
+    @abstractmethod
+    async def find_details(self, mission_id: str) -> Optional[MissionDetailsDTO]:
+        """Місія разом із записами довідників агентств і небесних тіл."""
 
     @abstractmethod
     async def find_by_ids(self, ids: List[str]) -> List[MissionDTO]:

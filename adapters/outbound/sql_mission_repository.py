@@ -9,12 +9,14 @@ from datetime import datetime
 from typing import AsyncIterator, List, Optional
 
 import asyncpg
-from sqlalchemy import DateTime, Integer, String, Text, delete, func, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import selectinload
 
+from adapters.outbound.orm_models import AgencyRow, Base, CelestialBodyRow, MissionRow
+from adapters.outbound.reference_data import AGENCIES, BODIES
 from application.mission_ports import MissionRepositoryPort
-from domain.mission_dtos import MissionDTO, MissionFilter
+from domain.mission_dtos import MissionDetailsDTO, MissionDTO, MissionFilter
 
 DISTRIBUTION_COLUMN = "id"
 # Порядок колонок для COPY / INSERT … VALUES; created_at заповнює БД (DEFAULT now())
@@ -42,38 +44,6 @@ log = logging.getLogger(__name__)
 # Для звичайного PostgreSQL параметр із крапкою — просто невідомий користувацький параметр, він не заважає
 CITUS_SESSION_SETTINGS = {"citus.max_cached_conns_per_worker": "16"}
 VACUUM_TIMEOUT_S = 24 * 3600
-
-
-class Base(DeclarativeBase):
-    pass
-
-
-class MissionRow(Base):
-    __tablename__ = "missions"
-
-    # Колонка розподілу Citus (входить у PRIMARY KEY, як того вимагає Citus)
-    id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    name: Mapped[str] = mapped_column(String(255))
-    type: Mapped[str] = mapped_column(String(32), index=True)
-    status: Mapped[str] = mapped_column(String(32), index=True)
-    agency_id: Mapped[str] = mapped_column(String(64), index=True)
-    celestial_body_id: Mapped[str] = mapped_column(String(64), index=True)
-    launch_year: Mapped[int] = mapped_column(Integer, index=True)
-    description: Mapped[str] = mapped_column(Text, default="")
-    report: Mapped[str] = mapped_column(Text, default="")
-    # Час вставки (годинник БД). Map-reduce рахує лише рядки до моменту зрізу, щоб
-    # пряме читання воркерів і перевірка через координатор бачили однакові дані
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-
-    @classmethod
-    def from_dto(cls, m: MissionDTO) -> "MissionRow":
-        return cls(**m.model_dump())
-
-    def to_dto(self) -> MissionDTO:
-        return MissionDTO(id=self.id, name=self.name, type=self.type, status=self.status,
-                          agency_id=self.agency_id, celestial_body_id=self.celestial_body_id,
-                          launch_year=self.launch_year, description=self.description or "",
-                          report=self.report or "")
 
 
 class SqlMissionRepository(MissionRepositoryPort):
@@ -104,6 +74,12 @@ class SqlMissionRepository(MissionRepositoryPort):
                 if not has_column:
                     await conn.execute(text("ALTER TABLE missions ADD COLUMN "
                                             "created_at timestamptz NOT NULL DEFAULT now()"))
+        # merge: немає такого рядка — INSERT, змінився — UPDATE, такий самий — нічого
+        async with self._session.begin() as s:
+            for a in AGENCIES:
+                await s.merge(AgencyRow(**a.model_dump()))
+            for b in BODIES:
+                await s.merge(CelestialBodyRow(**b.model_dump()))
 
     async def close(self) -> None:
         if self._pg_pool is not None:
@@ -152,6 +128,14 @@ class SqlMissionRepository(MissionRepositoryPort):
         async with self._session() as s:
             row = await s.get(MissionRow, mission_id)
             return row.to_dto() if row else None
+
+    async def find_details(self, mission_id: str) -> Optional[MissionDetailsDTO]:
+        # selectinload — окремі короткі запити до довідників замість JOIN розподіленої таблиці зі звичайними
+        stmt = (select(MissionRow).where(MissionRow.id == mission_id)
+                .options(selectinload(MissionRow.agency), selectinload(MissionRow.celestial_body)))
+        async with self._session() as s:
+            row = (await s.scalars(stmt)).one_or_none()
+            return row.to_details() if row else None
 
     async def find_by_ids(self, ids: List[str]) -> List[MissionDTO]:
         if not ids:

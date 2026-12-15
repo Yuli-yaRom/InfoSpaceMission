@@ -5,7 +5,8 @@
 Навантажувальне тестування, видалення даних і відключення шарда без втрати даних — у
 [docs/load_testing.md](docs/load_testing.md); шард на іншому комп'ютері — [docs/multi_host.md](docs/multi_host.md);
 відмови, гарантії й резервні копії — [docs/resilience.md](docs/resilience.md);
-перенесення в іншу БД або на інший сервер — [docs/migration.md](docs/migration.md).
+перенесення в іншу БД або на інший сервер — [docs/migration.md](docs/migration.md);
+ORM-моделі та зв'язки — [docs/orm.md](docs/orm.md).
 
 ## Сховища
 
@@ -57,7 +58,7 @@ pytest
 ## API
 
 - `GET  /api/missions?body=&type=&status=&year_from=&year_to=&limit=&offset=` — фільтри (SQL)
-- `GET  /api/missions/{id}` — картка місії
+- `GET  /api/missions/{id}` — картка місії; `/api/missions/{id}/details` — разом з агентством і тілом (зв'язки ORM)
 - `POST /api/missions` — створити місію
 - `GET  /api/search?q=...` (+ ті самі фільтри) — пошук з підсвічуванням, `cache: HIT|MISS`, `took_ms`
 - `GET  /api/search/sync`, `POST /api/search/reindex` — скільки місій чекає доіндексації; повна перебудова індексу

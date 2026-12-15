@@ -5,13 +5,14 @@ import html
 import re
 from typing import AsyncIterator, Dict, List, Optional
 
+from adapters.outbound.reference_data import AGENCIES, BODIES
 from application.mission_ports import (
     MissionRepositoryPort, MissionSearchPort, RecentQueriesPort, RecommendationCachePort,
     SearchCachePort,
 )
 from domain.dtos import RecommendationDTO
 from domain.mission_dtos import (
-    MissionDTO, MissionFilter, RecentQueryDTO, SearchHitDTO, SearchPageDTO,
+    MissionDetailsDTO, MissionDTO, MissionFilter, RecentQueryDTO, SearchHitDTO, SearchPageDTO,
 )
 
 
@@ -39,6 +40,13 @@ class InMemoryMissionRepository(MissionRepositoryPort):
 
     async def find_by_id(self, mission_id: str) -> Optional[MissionDTO]:
         return self._items.get(mission_id)
+
+    async def find_details(self, mission_id: str) -> Optional[MissionDetailsDTO]:
+        m = self._items.get(mission_id)
+        if m is None:
+            return None
+        return MissionDetailsDTO(**m.model_dump(), agency=next((a for a in AGENCIES if a.id == m.agency_id), None),
+                                 celestial_body=next((b for b in BODIES if b.id == m.celestial_body_id), None))
 
     async def find_by_ids(self, ids: List[str]) -> List[MissionDTO]:
         return [self._items[i] for i in ids if i in self._items]

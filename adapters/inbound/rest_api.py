@@ -13,7 +13,7 @@ from domain.dtos import RecommendationDTO
 from domain.mission_dtos import (
     BenchmarkRunDTO, BenchmarkStartRequest, ClusterEventDTO, DeleteResultDTO, ExplainDTO,
     GeneratorSettingsPatch, GeneratorStatusDTO, MapReduceResultDTO, MetricSampleDTO,
-    MissionCreateRequest, MissionDTO, MissionFilter, MissionPageDTO, NodeHealthDTO,
+    MissionCreateRequest, MissionDetailsDTO, MissionDTO, MissionFilter, MissionPageDTO, NodeHealthDTO,
     RecentQueryDTO, ResilienceCheckDTO, ResilienceSnapshotDTO, SearchResultDTO,
     ShardDistributionDTO, StatsDTO, VacuumResultDTO, SearchSyncStatusDTO,
 )
@@ -36,6 +36,8 @@ class MissionQueryRestController:
         self.router = APIRouter(prefix="/api")
         self.router.add_api_route("/missions", self.list_missions, methods=["GET"], response_model=MissionPageDTO)
         self.router.add_api_route("/missions/{mission_id}", self.get_mission, methods=["GET"], response_model=MissionDTO)
+        self.router.add_api_route("/missions/{mission_id}/details", self.get_details, methods=["GET"],
+                                  response_model=MissionDetailsDTO)
 
     async def list_missions(
         self,
@@ -62,6 +64,15 @@ class MissionQueryRestController:
         if mission is None:
             raise HTTPException(status_code=404, detail="Місію не знайдено")
         return mission
+
+    async def get_details(self, mission_id: str) -> MissionDetailsDTO:
+        try:
+            details = await self._uc.get_details(mission_id)
+        except Exception as e:  # noqa: BLE001
+            raise _db_unavailable(e)
+        if details is None:
+            raise HTTPException(status_code=404, detail="Місію не знайдено")
+        return details
 
 
 class MissionSearchRestController:
