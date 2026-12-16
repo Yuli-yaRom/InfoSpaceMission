@@ -23,10 +23,44 @@
 
   // ---------------- Генератор ----------------
   let formDirty = false;
+
+  // Повзунок режиму запису: 0 — пауза, останнє положення — максимум (скільки встигає БД),
+  // між ними — фіксовані швидкості (рядків/с)
+  const SPEED_STOPS = [0, 10, 25, 50, 100, 250, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000, 'max'];
+  const MAX_STOP = SPEED_STOPS.length - 1;
+  const speedEl = $('gen-speed');
+  let speedDragging = false, speedTimer = null;
+
+  function stopLabel(i) {
+    const s = SPEED_STOPS[i];
+    if (s === 0) return 'Пауза';
+    if (s === 'max') return 'Максимум (скільки встигає БД)';
+    return s.toLocaleString('uk') + ' рядків/с';
+  }
+  // Положення повзунка, що відповідає поточним налаштуванням сервера
+  function stopFromSettings(s) {
+    if (s.max_speed) return MAX_STOP;
+    if (!s.docs_per_second) return 0;
+    let best = 1;
+    for (let i = 1; i < MAX_STOP; i++) {
+      if (Math.abs(SPEED_STOPS[i] - s.docs_per_second) < Math.abs(SPEED_STOPS[best] - s.docs_per_second)) best = i;
+    }
+    return best;
+  }
+  const speedPatch = (i) => (i === MAX_STOP ? { max_speed: true } : { max_speed: false, docs_per_second: SPEED_STOPS[i] });
+  function showSpeed(i) {
+    speedEl.value = i;
+    $('gen-speed-label').textContent = stopLabel(i);
+  }
+  async function applySpeed() {
+    clearTimeout(speedTimer);
+    speedTimer = null;
+    try { renderStatus(await api('/api/generator', json('PUT', speedPatch(Number(speedEl.value))))); }
+    catch (err) { $('gen-error').textContent = err.message; }
+  }
+
   function fillForm(s) {
     const f = $('gen-form');
-    f.mode.value = s.max_speed ? 'max' : (s.docs_per_second === 0 ? 'pause' : 'rate');
-    if (s.docs_per_second) f.docs_per_second.value = s.docs_per_second;
     for (const k of ['batch_size', 'writers', 'updates_per_second', 'deletes_per_second', 'bulk_update_every_s']) f[k].value = s[k];
     f.index_search.checked = s.index_search;
   }
@@ -49,24 +83,34 @@
   async function loadGenerator() {
     try {
       const st = await api('/api/generator');
+      if (!speedDragging) showSpeed(stopFromSettings(st.settings));   // повзунок показує поточний стан сервера
       if (!formDirty) fillForm(st.settings);
       renderStatus(st);
     } catch (_) {}
   }
-  $('gen-form').addEventListener('input', () => { formDirty = true; });
+  // Повзунок застосовується одразу (з невеликою затримкою, щоб не слати запит на кожен крок),
+  // тому на нього не реагує прапорець «форму змінено»
+  speedEl.addEventListener('pointerdown', () => { speedDragging = true; });
+  speedEl.addEventListener('input', () => {
+    showSpeed(Number(speedEl.value));
+    clearTimeout(speedTimer);
+    speedTimer = setTimeout(applySpeed, 150);
+  });
+  speedEl.addEventListener('change', () => { speedDragging = false; applySpeed(); });
+  speedEl.addEventListener('blur', () => { speedDragging = false; });
+
+  $('gen-form').addEventListener('input', (e) => { if (e.target !== speedEl) formDirty = true; });
   $('gen-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const f = e.target, mode = f.mode.value;
+    const f = e.target;
     const patch = {
-      max_speed: mode === 'max',
-      docs_per_second: mode === 'pause' ? 0 : Number(f.docs_per_second.value || 0),
+      ...speedPatch(Number(speedEl.value)),
       batch_size: Number(f.batch_size.value), writers: Number(f.writers.value),
       index_search: f.index_search.checked,
       updates_per_second: Number(f.updates_per_second.value || 0),
       deletes_per_second: Number(f.deletes_per_second.value || 0),
       bulk_update_every_s: Number(f.bulk_update_every_s.value || 0),
     };
-    if (mode === 'rate' && !patch.docs_per_second) { $('gen-error').textContent = 'Вкажіть швидкість (рядків/с)'; return; }
     try { renderStatus(await api('/api/generator', json('PUT', patch))); formDirty = false; }
     catch (err) { $('gen-error').textContent = err.message; }
   });

@@ -276,10 +276,13 @@
       <form id="gen-form" class="row">
         <fieldset>
           <legend>Режим запису</legend>
-          <label class="inline"><input type="radio" name="mode" value="pause"> Пауза</label>
-          <label class="inline"><input type="radio" name="mode" value="rate" checked> Фіксована швидкість</label>
-          <label class="inline"><input type="radio" name="mode" value="max"> Максимум (скільки встигає БД)</label>
-          <label>Рядків/с <input name="docs_per_second" type="number" min="1" max="200000" step="100" style="width:110px"></label>
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+            <input type="range" id="gen-speed" min="0" max="15" step="1" value="4" style="width:320px">
+            <b id="gen-speed-label" style="min-width:200px">100 рядків/с</b>
+          </div>
+          <div style="display:flex;justify-content:space-between;width:320px;font-size:12px;color:var(--muted)">
+            <span>Пауза</span><span>Максимум</span>
+          </div>
         </fieldset>
         <fieldset>
           <legend>Як пише</legend>
