@@ -3,7 +3,7 @@
 Маппінг: report/description — text з analyzer: english (стемінг: landing ≈ landed ≈ lands),
 фільтри — keyword (з нормалізатором до нижнього регістру).
 """
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from elasticsearch import AsyncElasticsearch
 from elasticsearch.helpers import async_bulk
@@ -85,6 +85,12 @@ class ElasticsearchMissionSearchAdapter(MissionSearchPort):
         await self._ensure_index()
         return int((await self._es.count(index=self._index))["count"])
 
+    async def count_filtered(self, flt: MissionFilter) -> Optional[int]:
+        # Фільтри по keyword/integer ES тримає як закешовані бітові множини: точний count за тілом, типом,
+        # статусом і роками на 190 млн документів — ~2 мс (перший раз ~1 с). Той самий count(*) у Citus — 17 с
+        res = await self._es.count(index=self._index, query={"bool": {"filter": self._filters(flt)}})
+        return int(res["count"])
+
     @staticmethod
     def _filters(flt: MissionFilter) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
@@ -100,21 +106,26 @@ class ElasticsearchMissionSearchAdapter(MissionSearchPort):
     def _to_dto(hit: Dict[str, Any]) -> MissionDTO:
         return MissionDTO(id=hit["_id"], **hit["_source"])
 
+    # Скільки збігів рахувати точно. track_total_hits=True змушує ES перебрати всі збіги: на 190 млн
+    # документів «moon landing» (140 млн збігів) — 4,8 с, з межею 10 000 — 0,12 с. Глибше 10 000
+    # результатів ES однаково не гортає (index.max_result_window), тож для сторінок межа нічого не змінює
+    TOTAL_HITS_CAP = 10_000
+
     async def search(self, text: str, flt: MissionFilter) -> SearchPageDTO:
         has_text = bool(text.strip())
         must = ([{"multi_match": {"query": text, "fields": ["name^3", "report", "description"],
                                   "fuzziness": "AUTO"}}] if has_text else [{"match_all": {}}])
         kwargs: Dict[str, Any] = dict(
-            index=self._index, from_=flt.offset, size=flt.limit, track_total_hits=True,
+            index=self._index, from_=flt.offset, size=flt.limit, track_total_hits=self.TOTAL_HITS_CAP,
             query={"bool": {"must": must, "filter": self._filters(flt)}})
         if has_text:
             kwargs["highlight"] = _HIGHLIGHT
         else:
-            kwargs["sort"] = [{"launch_year": "desc"}]
+            kwargs["sort"] = [{"launch_year": flt.order}]
         res = await self._es.search(**kwargs)
         hits = res["hits"]
         return SearchPageDTO(
-            total=hits["total"]["value"],
+            total=hits["total"]["value"], total_exact=hits["total"].get("relation", "eq") == "eq",
             items=[SearchHitDTO(mission=self._to_dto(h), highlights=h.get("highlight", {}))
                    for h in hits["hits"]])
 

@@ -27,6 +27,8 @@ def normalize_text(text: str) -> str:
 def active_filters(flt: MissionFilter) -> Dict[str, Any]:
     """Лише задані фільтри (без пагінації) — для показу в списку останніх запитів."""
     data = flt.model_dump(exclude={"limit", "offset"})
+    if data.get("order") == "desc":
+        data.pop("order")   # типовий напрям не показуємо й не додаємо в ключ кешу — старі ключі лишаються дійсними
     return {k: (v.lower() if isinstance(v, str) else v) for k, v in data.items() if v not in (None, "")}
 
 

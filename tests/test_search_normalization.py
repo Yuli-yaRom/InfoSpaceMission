@@ -60,3 +60,10 @@ def test_service_serves_word_form_from_cache():
     second = asyncio.run(svc.search("landed rovers", MissionFilter()))
     assert (first.cache, second.cache) == ("MISS", "HIT")
     assert second.query == "landed rovers"
+
+
+def test_sort_direction_is_part_of_cache_key_only_when_not_default():
+    from application.search_normalization import cache_key
+    from domain.mission_dtos import MissionFilter
+    assert cache_key("", MissionFilter()) == cache_key("", MissionFilter(order="desc"))
+    assert cache_key("", MissionFilter(order="asc")) != cache_key("", MissionFilter())

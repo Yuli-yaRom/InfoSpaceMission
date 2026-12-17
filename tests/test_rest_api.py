@@ -55,3 +55,54 @@ def test_generator_settings(client):
     assert client.put("/api/generator", json={"docs_per_second": 0}).status_code == 200  # пауза
     assert client.get("/api/generator").json()["state"] == "paused"
     assert client.put("/api/generator", json={"docs_per_second": -1}).status_code == 422
+
+
+def test_list_total_is_exact_per_filter_from_search_index(client):
+    """Різні фільтри — різна кількість (і сторінок): кількість точна, з пошукового індексу."""
+    wide = client.get("/api/missions", params={"year_from": 1960, "year_to": 2030, "limit": 2}).json()
+    narrow = client.get("/api/missions", params={"year_from": 1969, "year_to": 1972, "limit": 2}).json()
+    assert wide["total_source"] == narrow["total_source"] == "elasticsearch"
+    assert wide["total_exact"] and narrow["total_exact"]
+    assert wide["total"] > narrow["total"] > 0
+
+
+def test_list_total_falls_back_to_capped_sql_when_index_is_down():
+    import asyncio
+
+    from adapters.outbound.in_memory_mission_repository import InMemoryMissionRepository, InMemoryMissionSearch
+    from application.mission_services import MissionQueryService
+    from domain.mission_dtos import MissionDTO, MissionFilter
+
+    class DownSearch(InMemoryMissionSearch):
+        async def count_filtered(self, flt):
+            raise ConnectionError("elasticsearch down")
+
+    repo = InMemoryMissionRepository()
+    asyncio.run(repo.save_many([MissionDTO(id=f"m{i}", name=f"M{i}", type="PROBE", status="ACTIVE", agency_id="NASA",
+                                           celestial_body_id="mars", launch_year=2000) for i in range(12)]))
+    svc = MissionQueryService(repo, DownSearch())
+    svc.TOTAL_CAP = 5
+    page = asyncio.run(svc.list_missions(MissionFilter(limit=3)))
+    assert page.total_source == "sql" and page.total == 5 and page.total_exact is False
+    page = asyncio.run(svc.list_missions(MissionFilter(limit=3, offset=6)))
+    assert page.total == 10 and page.total_exact is False          # сторінка глибше межі — «далі» є
+    page = asyncio.run(MissionQueryService(repo, DownSearch()).list_missions(MissionFilter(limit=3)))
+    assert page.total == 12 and page.total_exact is True
+
+
+def test_case_is_canonical_on_create_and_filters_any_case(client):
+    m = client.post("/api/missions", json={"name": "Case", "type": "probe", "status": "planned",
+                                           "agency_id": "NASA", "celestial_body_id": "Europa",
+                                           "launch_year": 2033}).json()
+    assert (m["type"], m["status"], m["celestial_body_id"]) == ("PROBE", "PLANNED", "europa")
+    items = client.get("/api/missions", params={"type": "probe", "body": "EUROPA", "year_from": 2033}).json()["items"]
+    assert [i["name"] for i in items] == ["Case"]
+
+
+def test_list_sort_direction(client):
+    desc = client.get("/api/missions", params={"limit": 100}).json()["items"]
+    asc = client.get("/api/missions", params={"limit": 100, "order": "asc"}).json()["items"]
+    years = [m["launch_year"] for m in desc]
+    assert years == sorted(years, reverse=True)
+    assert [m["launch_year"] for m in asc] == sorted(years)
+    assert client.get("/api/missions", params={"order": "sideways"}).status_code == 422

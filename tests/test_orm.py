@@ -78,3 +78,26 @@ def test_details_endpoint():
         m = c.get("/api/missions", params={"body": "moon"}).json()["items"][0]
         assert c.get(f"/api/missions/{m['id']}/details").json()["celestial_body"]["name"] == "Місяць"
         assert c.get("/api/missions/missing/details").status_code == 404
+
+
+def test_sql_count_up_to_stops_at_cap_and_page_index_exists(tmp_path):
+    """Обмежений count для сторінок списку (SELECT count(*) FROM (… LIMIT cap)) і індекс у порядку сторінок."""
+    import uuid
+
+    from sqlalchemy import inspect
+
+    from domain.mission_dtos import MissionDTO, MissionFilter
+    repo = _sql_repo(tmp_path)
+
+    async def scenario():
+        await repo.init_schema()
+        await repo.insert_bulk([MissionDTO(id=str(uuid.uuid4()), name=f"M{i}", type="PROBE", status="ACTIVE",
+                                           agency_id="NASA", celestial_body_id="mars" if i % 2 else "venus",
+                                           launch_year=2000 + i % 20) for i in range(50)])
+        assert await repo.count_up_to(MissionFilter(), 10) == 10
+        assert await repo.count_up_to(MissionFilter(body="mars"), 1000) == 25
+        async with repo.engine.connect() as conn:
+            names = await conn.run_sync(lambda c: [i["name"] for i in inspect(c).get_indexes("missions")])
+        assert "ix_missions_year_name_id" in names
+        await repo.close()
+    asyncio.run(scenario())

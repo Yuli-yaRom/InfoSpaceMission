@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import time
 import uuid
@@ -23,15 +24,35 @@ log = logging.getLogger(__name__)
 
 
 class MissionQueryService(MissionQueryUseCase):
-    """Структуровані запити (фільтри, пагінація) — з SQL."""
+    """Структуровані запити (фільтри, пагінація). Сторінка — з SQL (джерело істини); загальна кількість —
+    з Elasticsearch: точний count(*) за фільтрами в Citus на 190 млн рядків триває 17–70 с, а ES рахує
+    ту саму кількість за мілісекунди. Тож «mars 1990–1995» і «mars 1990–2000» показують різну кількість
+    сторінок. Якщо ES недоступний — SQL-підрахунок до TOTAL_CAP («понад N»)."""
 
-    def __init__(self, repository: MissionRepositoryPort):
+    TOTAL_CAP = 10_000
+    COUNT_TIMEOUT_S = 3.0
+
+    def __init__(self, repository: MissionRepositoryPort, search: Optional[MissionSearchPort] = None):
         self._repo = repository
+        self._search = search
 
     async def list_missions(self, flt: MissionFilter) -> MissionPageDTO:
         items = await self._repo.find_by_filters(flt)
-        total = await self._repo.count(flt)
-        return MissionPageDTO(total=total, items=items)
+        # Не менше, ніж уже видно: ES може трохи відставати від БД (індексація ~1 с, або генератор пише
+        # з вимкненим «Індексувати в Elasticsearch»), а сторінка, яку бачить користувач, точно існує
+        seen = flt.offset + len(items) + (1 if len(items) == flt.limit else 0)
+        if self._search is not None:
+            try:
+                n = await asyncio.wait_for(self._search.count_filtered(flt), self.COUNT_TIMEOUT_S)
+                if n is not None:
+                    return MissionPageDTO(total=max(n, seen), items=items, total_source="elasticsearch")
+            except Exception as e:  # noqa: BLE001 — ES недоступний: рахуємо в SQL з межею
+                log.info("Кількість за фільтрами з Elasticsearch недоступна (%s) — рахуємо в SQL до %d",
+                         type(e).__name__, self.TOTAL_CAP)
+        cap = max(self.TOTAL_CAP, flt.offset + flt.limit)
+        n = await self._repo.count_up_to(flt, cap + 1)
+        return MissionPageDTO(total=max(min(n, cap), seen if n > cap else 0), total_exact=n <= cap,
+                              items=items, total_source="sql")
 
     async def get_mission(self, mission_id: str) -> Optional[MissionDTO]:
         return await self._repo.find_by_id(mission_id)
@@ -175,6 +196,7 @@ class MissionSearchService(MissionSearchUseCase):
         took_ms = round((time.perf_counter() - started) * 1000, 2)
 
         entry = RecentQueryDTO(query=text.strip(), filters=active_filters(flt), total=page.total,
+                               total_exact=page.total_exact,
                                status="Знайдено" if page.total else "Пусто", cache=status,
                                at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
         log.info("Пошук «%s»%s → %s (%d), кеш %s, %.1f мс", entry.query,
@@ -184,7 +206,8 @@ class MissionSearchService(MissionSearchUseCase):
         except Exception:
             log.warning("Не вдалося оновити список останніх запитів", exc_info=True)
 
-        return SearchResultDTO(query=text, total=page.total, items=page.items, cache=status, took_ms=took_ms)
+        return SearchResultDTO(query=text, total=page.total, total_exact=page.total_exact, items=page.items,
+                               cache=status, took_ms=took_ms)
 
     async def recent(self, limit: int = 20) -> List[RecentQueryDTO]:
         try:

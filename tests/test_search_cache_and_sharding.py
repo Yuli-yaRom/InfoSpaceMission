@@ -140,6 +140,21 @@ def test_es_search_requests_html_encoded_highlight():
     assert "report" in es.last["query"]["bool"]["must"][0]["multi_match"]["fields"]
 
 
+def test_es_search_counts_hits_only_up_to_cap():
+    """Точний total для мільйонів збігів коштує секунди — ES рахує до 10 000, а UI показує «понад 10 000»."""
+    class ManyHits(_FakeES):
+        async def search(self, **kw):
+            self.last = kw
+            return {"hits": {"total": {"value": 10_000, "relation": "gte"}, "hits": []}}
+
+    es = ManyHits()
+    page = asyncio.run(ElasticsearchMissionSearchAdapter(client=es).search("moon landing", MissionFilter()))
+    assert es.last["track_total_hits"] == 10_000
+    assert page.total == 10_000 and page.total_exact is False
+    page = asyncio.run(ElasticsearchMissionSearchAdapter(client=_FakeES()).search("x", MissionFilter()))
+    assert page.total_exact is True
+
+
 # ---------- Redis-адаптери (фейковий клієнт) ----------
 class _FakePipe:
     def __init__(self, r):

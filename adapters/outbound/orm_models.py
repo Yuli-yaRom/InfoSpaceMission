@@ -18,7 +18,7 @@ mission_crew.mission_id → missions.id (ON DELETE CASCADE) і mission_crew.astr
 from datetime import datetime
 from typing import List, Optional
 
-from sqlalchemy import DateTime, Index, Integer, SmallInteger, String, Text, func
+from sqlalchemy import DateTime, Index, Integer, SmallInteger, String, Text, func, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from domain.mission_dtos import (
@@ -95,6 +95,9 @@ class CrewRow(Base):
 
 class MissionRow(Base):
     __tablename__ = "missions"
+    # Порядок сторінок списку місій (ORDER BY launch_year DESC, name, id). На наявній великій таблиці
+    # будується у фоні: SqlMissionRepository.ensure_background_indexes
+    __table_args__ = (Index("ix_missions_year_name_id", text("launch_year DESC"), "name", "id"),)
 
     # Колонка розподілу Citus (входить у PRIMARY KEY, як того вимагає Citus)
     id: Mapped[str] = mapped_column(String(36), primary_key=True)

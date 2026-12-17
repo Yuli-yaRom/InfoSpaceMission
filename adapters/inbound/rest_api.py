@@ -1,4 +1,4 @@
-from typing import Callable, List, Optional
+from typing import Callable, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import PlainTextResponse
@@ -49,9 +49,10 @@ class MissionQueryRestController:
         year_to: Optional[int] = None,
         limit: int = 10,
         offset: int = 0,
+        order: Literal["desc", "asc"] = "desc",
     ) -> MissionPageDTO:
         flt = MissionFilter(body=body, type=type, status=status, year_from=year_from,
-                            year_to=year_to, limit=limit, offset=offset)
+                            year_to=year_to, limit=limit, offset=offset, order=order)
         try:
             return await self._uc.list_missions(flt)
         except Exception as e:  # noqa: BLE001
@@ -130,9 +131,10 @@ class MissionSearchRestController:
         year_to: Optional[int] = None,
         limit: int = 10,
         offset: int = 0,
+        order: Literal["desc", "asc"] = "desc",
     ) -> SearchResultDTO:
         flt = MissionFilter(body=body, type=type, status=status, year_from=year_from,
-                            year_to=year_to, limit=limit, offset=offset)
+                            year_to=year_to, limit=limit, offset=offset, order=order)
         try:
             return await self._search.search(q, flt)
         except Exception as e:  # noqa: BLE001
