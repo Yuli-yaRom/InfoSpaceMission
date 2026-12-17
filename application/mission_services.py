@@ -9,7 +9,7 @@ from application.mission_ports import (
     MissionRepositoryPort, MissionSearchPort, MissionSearchUseCase,
     RecentQueriesPort, RecommendationCachePort, SearchCachePort,
 )
-from application.search_normalization import active_filters, cache_key
+from application.search_normalization import active_filters, cache_key, normalize_query
 from application.search_sync import SearchSync
 from application.write_ledger import WriteLedger
 from domain.dtos import RecommendationDTO
@@ -154,6 +154,8 @@ class MissionSearchService(MissionSearchUseCase):
     async def search(self, text: str, flt: MissionFilter) -> SearchResultDTO:
         started = time.perf_counter()
         key = cache_key(text, flt)
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug("Пошук «%s»: нормалізовано до %s → %s", text, normalize_query(text, flt), key)
         page: Optional[SearchPageDTO] = None
         try:
             page = await self._cache.get(key)

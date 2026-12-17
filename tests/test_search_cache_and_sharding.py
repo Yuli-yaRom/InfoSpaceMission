@@ -36,7 +36,7 @@ def _m(name, body="mars", report="", status="ACTIVE", year=2000):
 def test_normalization_ignores_case_punctuation_and_word_order():
     f = MissionFilter(body="Mars")
     assert cache_key("Rover, LANDING!", f) == cache_key("landing   rover", MissionFilter(body="mars"))
-    assert normalize_query("b a", MissionFilter()).startswith("q=a b|")
+    assert normalize_query("rover lander", MissionFilter()).startswith("q=lander rover|")
 
 
 def test_normalization_distinguishes_filters_and_pages():
