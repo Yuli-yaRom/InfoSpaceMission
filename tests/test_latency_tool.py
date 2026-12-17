@@ -36,3 +36,16 @@ def test_open_loop_rate_errors_and_cache_share():
     assert s["details"]["ok"] == 0 and s["details"]["errors"] > 0 and "503" in t.last_error
     assert s["mission"]["ok"] > 0 and s["усі"]["p95"] is not None
     assert t.searches > 0 and 0 < t.cache_hits < t.searches
+
+
+def test_cold_search_keeps_the_query_words_and_varies_only_the_cache_key():
+    """Пошук вимагає всіх слів: --cold не може дописувати слово, інакше результат порожній і нечесно швидкий."""
+    from tools.latency_test import _WORDS, LatencyTest
+    t = LatencyTest(None, ["a"], ["x"], ["search"], cold=True)
+    keys = set()
+    for _ in range(20):
+        path, params = t._request("search")
+        assert all(w in _WORDS for w in params["q"].split()) and len(params["q"].split()) == 2
+        assert params["year_to"] > 2025
+        keys.add((params["q"], params["year_to"]))
+    assert len(keys) > 15

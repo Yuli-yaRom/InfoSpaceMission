@@ -14,8 +14,9 @@
     list      GET /api/missions?body=…&year_from=…&year_to=… — фільтри, сторінка 20, усі шарди
     astronaut GET /api/astronauts/{id}       — профіль і перша сторінка місій (JOIN на всіх шардах)
 
---cold додає до кожного пошукового запиту випадкове слово: результат той самий (оператор OR), але ключ кешу
-новий — так міряється Elasticsearch без кешу Redis. Без --cold частина запитів повторюється й іде з кешу.
+--cold додає до кожного пошукового запиту year_to з випадковим роком у майбутньому: результат той самий
+(усі місії раніші), але ключ кешу новий — так міряється Elasticsearch без кешу Redis. Не випадкове слово:
+пошук вимагає всіх слів запиту, тож зайве слово давало б порожній (і тому швидкий) результат. Без --cold частина запитів повторюється й іде з кешу.
 
 Результат друкується таблицею (markdown) і дописується в logs/latency.jsonl разом зі станом генератора.
 """
@@ -25,7 +26,6 @@ import json
 import math
 import os
 import random
-import string
 import time
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
@@ -65,7 +65,7 @@ class LatencyTest:
         if kind == "search":
             q = " ".join(random.sample(_WORDS, 2))
             if self.cold:
-                q += " " + "".join(random.choices(string.ascii_lowercase, k=8))
+                return "/api/search", {"q": q, "year_to": random.randint(2100, 99_999)}
             return "/api/search", {"q": q}
         if kind == "mission":
             return f"/api/missions/{random.choice(self.ids)}", None
