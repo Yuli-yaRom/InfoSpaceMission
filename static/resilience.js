@@ -34,12 +34,13 @@
       const kv = $('res-gen'); kv.replaceChildren();
       const add = (v, label) => { const d = el('div'); d.append(el('b', {}, v), el('span', {}, label)); kv.appendChild(d); };
       const box = el('div');
-      box.append(el('span', { class: 'state ' + st.state }, { running: 'пише', paused: 'пауза', retrying: 'повторює запис' }[st.state]),
+      box.append(el('span', { class: 'state ' + st.state }, { running: 'пише', partial: 'пише частково', paused: 'пауза', retrying: 'повторює запис' }[st.state]),
                  el('span', { style: 'display:block' }, st.retrying_since ? 'з ' + time(st.retrying_since) : 'генератор'));
       kv.appendChild(box);
       add(fmt(st.generated), 'згенеровано');
       add(fmt(st.inserted), 'записано в БД');
       add(fmt(st.pending), 'у буфері (чекає запису)');
+      for (const [node, n] of Object.entries(st.parked || {})) add(fmt(n), `чекають вузла ${node}`);
       add(fmt(st.failed_attempts), 'невдалих спроб');
       const sync = await (await fetch('/api/search/sync')).json();
       add(sync.full ? (sync.rebuilding ? 'перебудова' : 'чекає') : fmt(sync.pending), 'доіндексація пошуку');

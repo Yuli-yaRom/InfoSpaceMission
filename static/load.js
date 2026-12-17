@@ -64,7 +64,7 @@
     for (const k of ['batch_size', 'writers', 'updates_per_second', 'deletes_per_second', 'bulk_update_every_s']) f[k].value = s[k];
     f.index_search.checked = s.index_search;
   }
-  const STATE_UA = { running: 'пише', paused: 'пауза', retrying: 'повторює запис (БД недоступна)' };
+  const STATE_UA = { running: 'пише', partial: 'пише частково (вузол недоступний)', paused: 'пауза', retrying: 'повторює запис (БД недоступна)' };
 
   function renderStatus(st) {
     const kv = $('gen-kv'); kv.replaceChildren();
@@ -74,6 +74,8 @@
     add(fmt(st.generated), 'згенеровано');
     add(fmt(st.inserted), 'записано в БД');
     add(`${fmt(st.pending)} / ${fmt(st.buffer_limit)}`, 'у буфері / ліміт');
+    // Черги вузлів, що не приймають запис (входять у буфер); інші вузли тим часом пишуть
+    for (const [node, n] of Object.entries(st.parked || {})) add(fmt(n), `чекають вузла ${node}`);
     add(fmt(st.failed_attempts), 'невдалих спроб (повторено)');
     add(`${fmt(st.updated)} / ${fmt(st.deleted)} / ${fmt(st.bulk_updates)}`, 'UPDATE / DELETE / масових');
     if (st.es_failures) add(fmt(st.es_failures), 'помилок Elasticsearch');

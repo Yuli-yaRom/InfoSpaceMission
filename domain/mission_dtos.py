@@ -152,7 +152,7 @@ class GeneratorSettingsPatch(BaseModel):
 
 class GeneratorStatusDTO(BaseModel):
     settings: GeneratorSettingsDTO
-    state: str                    # running | paused | retrying
+    state: str                    # running | partial | paused | retrying
     generated: int                # прийнято від джерела даних (згенеровано)
     inserted: int                 # підтверджено записаних у БД
     pending: int                  # у буфері: прийнято, але ще не записано
@@ -165,6 +165,9 @@ class GeneratorStatusDTO(BaseModel):
     last_error: Optional[str] = None
     last_error_at: Optional[str] = None
     retrying_since: Optional[str] = None
+    # Рядки, що чекають, поки вузол знову прийме запис: вузол -> кількість (уже входять у pending).
+    # Інші вузли тим часом пишуть далі (стан partial)
+    parked: Dict[str, int] = {}
 
 
 class MetricSampleDTO(BaseModel):

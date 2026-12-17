@@ -78,6 +78,7 @@
   .state::before { content:''; width:7px; height:7px; border-radius:50%; background:currentColor; }
   .state.running, .state.up { color:var(--good); background:color-mix(in srgb, var(--good) 14%, transparent); }
   .state.paused { color:var(--muted); background:var(--line); }
+  .state.partial { color:var(--warn); background:color-mix(in srgb, var(--warn) 14%, transparent); }
   .state.retrying, .state.down { color:var(--err); background:color-mix(in srgb, var(--err) 14%, transparent); }
   .kv { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:10px; margin:10px 0; }
   .kv div { background:var(--bg); border-radius:6px; padding:8px 10px; }
@@ -602,7 +603,7 @@ $('add-form').addEventListener('submit', async (e) => {
 
 // ---- Статистика в шапці (раз на 2 с) ----
 // Кількість рядків — лічильник застосунку (без count(*) щосекунди: на десятках ГБ він сам навантажував би БД)
-const STATE_UA = { running: 'пише', paused: 'пауза', retrying: 'повторює запис' };
+const STATE_UA = { running: 'пише', partial: 'пише частково', paused: 'пауза', retrying: 'повторює запис' };
 async function refreshStats() {
   try {
     const s = await (await fetch('/api/stats')).json();

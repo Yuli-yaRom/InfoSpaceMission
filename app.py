@@ -41,7 +41,7 @@ from application.benchmark_service import BenchmarkService
 from application.data_admin_service import DataAdminService
 from application.load_metrics import MetricsRecorder
 from application.mapreduce_service import MapReduceService, ShardingService
-from application.mission_ports import ClusterHealthPort
+from application.mission_ports import ClusterHealthPort, WriteRouterPort
 from application.mission_services import (
     MissionCommandService, MissionQueryService, MissionSearchService, RecommendationService,
 )
@@ -160,7 +160,9 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
     generator = FakeGeneratorAdapter(
         commands, GeneratorSettingsDTO(docs_per_second=int(os.getenv("GENERATOR_RATE", "100"))),
         buffer_limit=int(os.getenv("GENERATOR_BUFFER", "100000")),
-        journal=FileBufferJournal(f"{spool_dir}/buffer") if spool_dir else None)
+        journal=FileBufferJournal(f"{spool_dir}/buffer") if spool_dir else None,
+        # Запис по вузлах: відмова одного воркера не зупиняє запис на інші (без Citus — пачка цілком)
+        router=shards if isinstance(shards, WriteRouterPort) else None)
     recorder = MetricsRecorder(repo, generator, ledger)
     resilience = ResilienceService(repo, ledger, generator, health, shards)
     generator.on_event = resilience.log_event
