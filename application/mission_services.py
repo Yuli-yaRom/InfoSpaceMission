@@ -17,7 +17,7 @@ from application.write_ledger import WriteLedger
 from domain.dtos import RecommendationDTO
 from domain.mission_dtos import (
     MissionCreateRequest, MissionDetailsDTO, MissionDTO, MissionFilter, MissionPageDTO, RecentQueryDTO,
-    SearchPageDTO, SearchResultDTO, StatsDTO,
+    SearchOverloadedError, SearchPageDTO, SearchResultDTO, StatsDTO,
 )
 
 log = logging.getLogger(__name__)
@@ -30,11 +30,16 @@ class MissionQueryService(MissionQueryUseCase):
     сторінок. Якщо ES недоступний — SQL-підрахунок до TOTAL_CAP («понад N»)."""
 
     TOTAL_CAP = 10_000
-    COUNT_TIMEOUT_S = 3.0
+    # Підрахунок у ES зазвичай ~2 мс (перший раз для фільтра — до ~1 с). Якщо ES зайнятий, список не
+    # чекає довше за це, а рахує в SQL з межею. Без кешу: після видалення чи вставки число має бути свіжим
+    COUNT_TIMEOUT_S = 1.5
 
     def __init__(self, repository: MissionRepositoryPort, search: Optional[MissionSearchPort] = None):
         self._repo = repository
         self._search = search
+
+    async def _index_count(self, flt: MissionFilter) -> Optional[int]:
+        return await asyncio.wait_for(self._search.count_filtered(flt), self.COUNT_TIMEOUT_S)
 
     async def list_missions(self, flt: MissionFilter) -> MissionPageDTO:
         items = await self._repo.find_by_filters(flt)
@@ -43,7 +48,7 @@ class MissionQueryService(MissionQueryUseCase):
         seen = flt.offset + len(items) + (1 if len(items) == flt.limit else 0)
         if self._search is not None:
             try:
-                n = await asyncio.wait_for(self._search.count_filtered(flt), self.COUNT_TIMEOUT_S)
+                n = await self._index_count(flt)
                 if n is not None:
                     return MissionPageDTO(total=max(n, seen), items=items, total_source="elasticsearch")
             except Exception as e:  # noqa: BLE001 — ES недоступний: рахуємо в SQL з межею
@@ -168,13 +173,36 @@ class MissionSearchService(MissionSearchUseCase):
     """Cache-aside (п. 15): Redis search:<hash> -> (промах) -> Elasticsearch -> Redis з TTL.
     Кожен запит також потрапляє в список останніх запитів (LPUSH + LTRIM)."""
 
+    # Обмеження одночасних запитів до Elasticsearch (bulkhead). Без нього під навантаженням повільні
+    # пошуки накопичувались: ES-черга росла, чекали всі (і підрахунок для списку місій), а відповіді
+    # затягувались до хвилин. Тепер понад MAX_CONCURRENT пошуків чекають місця щонайбільше QUEUE_WAIT_S,
+    # далі — одразу 503 «перевантажено». Запити з кешу Redis обмеження не стосується
+    MAX_CONCURRENT = 16
+    QUEUE_WAIT_S = 1.0
+
     def __init__(self, search: MissionSearchPort, cache: SearchCachePort,
-                 recent: RecentQueriesPort, ttl_seconds: int = 300, keep_recent: int = 20):
+                 recent: RecentQueriesPort, ttl_seconds: int = 300, keep_recent: int = 20,
+                 max_concurrent: Optional[int] = None):
         self._search = search
         self._cache = cache
         self._recent = recent
         self._ttl = ttl_seconds
         self._keep = keep_recent
+        self._slots = asyncio.Semaphore(max_concurrent or self.MAX_CONCURRENT)
+        self.rejected = 0
+
+    async def _search_limited(self, text: str, flt: MissionFilter) -> SearchPageDTO:
+        try:
+            await asyncio.wait_for(self._slots.acquire(), self.QUEUE_WAIT_S)
+        except asyncio.TimeoutError:
+            self.rejected += 1
+            log.warning("Пошук «%s» відхилено: уже %d запитів до Elasticsearch (усього відхилено %d)",
+                        text, self.MAX_CONCURRENT, self.rejected)
+            raise SearchOverloadedError(f"одночасно виконується {self.MAX_CONCURRENT} пошуків") from None
+        try:
+            return await self._search.search(text, flt)
+        finally:
+            self._slots.release()
 
     async def search(self, text: str, flt: MissionFilter) -> SearchResultDTO:
         started = time.perf_counter()
@@ -188,7 +216,7 @@ class MissionSearchService(MissionSearchUseCase):
             log.warning("Redis недоступний, шукаємо без кешу", exc_info=True)
         status = "HIT" if page is not None else "MISS"
         if page is None:
-            page = await self._search.search(text, flt)
+            page = await self._search_limited(text, flt)
             try:
                 await self._cache.put(key, page, self._ttl)
             except Exception:

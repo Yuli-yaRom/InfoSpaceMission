@@ -16,7 +16,7 @@ from domain.mission_dtos import (
     MissionCreateRequest, MissionDetailsDTO, MissionDTO, MissionFilter, MissionPageDTO, NodeHealthDTO,
     RecentQueryDTO, ResilienceCheckDTO, ResilienceSnapshotDTO, SearchResultDTO, ShadowReadSettingsPatch,
     ShadowReadStatusDTO,
-    ShardDistributionDTO, StatsDTO, VacuumResultDTO, SearchSyncStatusDTO,
+    ShardDistributionDTO, StatsDTO, VacuumResultDTO, SearchSyncStatusDTO, SearchOverloadedError,
 )
 
 
@@ -26,6 +26,10 @@ def _db_unavailable(e: Exception) -> HTTPException:
 
 
 def _search_unavailable(e: Exception) -> HTTPException:
+    if isinstance(e, SearchOverloadedError):
+        # Не помилка ES, а захист від перевантаження: клієнт може повторити за секунду
+        return HTTPException(status_code=503, headers={"Retry-After": "1"},
+                             detail=f"Пошук перевантажений ({e}) — спробуйте ще раз за секунду")
     return HTTPException(status_code=503, detail=f"Пошук тимчасово недоступний: {type(e).__name__}")
 
 

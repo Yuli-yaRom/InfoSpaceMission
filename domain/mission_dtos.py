@@ -109,6 +109,11 @@ class AstronautSearchResultDTO(BaseModel):
     items: List[AstronautHitDTO]
 
 
+class SearchOverloadedError(Exception):
+    """Одночасних пошукових запитів уже стільки, скільки витримує Elasticsearch: новий відхиляється одразу,
+    а не стає в чергу, що росте без меж (backpressure для читання)."""
+
+
 class MissionFilter(BaseModel):
     body: Optional[str] = None
     type: Optional[str] = None
