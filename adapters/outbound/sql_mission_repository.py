@@ -5,6 +5,7 @@
 а пошук місії за id іде рівно в один шард. Обґрунтування й заміри — docs/db_topology.md.
 """
 import logging
+import time
 from datetime import datetime
 from typing import AsyncIterator, List, Optional
 
@@ -63,6 +64,7 @@ class SqlMissionRepository(MissionRepositoryPort):
             url, pool_pre_ping=True,
             connect_args={"server_settings": CITUS_SESSION_SETTINGS} if url.startswith("postgresql") else {})
         self._session = async_sessionmaker(self._engine, expire_on_commit=False)
+        self._created_at_index_ready = False
         # Окремий пул asyncpg для масового запису (COPY) і службових команд (VACUUM, розмір).
         # Лише для PostgreSQL; на SQLite (тести) ті самі методи йдуть через SQLAlchemy Core
         self._pg_pool: Optional[asyncpg.Pool] = None
@@ -294,6 +296,45 @@ class SqlMissionRepository(MissionRepositoryPort):
             else:
                 await conn.execute(delete(CrewRow))
                 await conn.execute(delete(MissionRow))
+
+    CREATED_AT_INDEX = "ix_missions_created_at_brin"
+
+    async def count_created_between(self, older_s: float, newer_s: float) -> Optional[int]:
+        """count(*) за created_at (годинник координатора, now() транзакції вставки). З BRIN-індексом
+        читаються лише сторінки останніх секунд — кілька мс навіть на сотнях мільйонів рядків."""
+        if not self._is_pg:
+            return None   # SQLite (тести) зберігає created_at рядком без часового поясу — тут не міряємо
+        if not self._created_at_index_ready:
+            return None   # без індексу це був би повний скан сотень мільйонів рядків щосекунди
+        pool = await self._pg()
+        async with pool.acquire() as conn:
+            return int(await conn.fetchval(
+                "SELECT count(*) FROM missions WHERE created_at > now() - make_interval(secs => $1) "
+                "AND created_at <= now() - make_interval(secs => $2)", float(older_s), float(newer_s), timeout=10))
+
+    async def ensure_created_at_index(self) -> None:
+        """BRIN-індекс на created_at: рядки дописуються в кінець таблиці, тож час вставки зростає разом
+        з номером сторінки, і BRIN (мінімум/максимум на кожні 32 сторінки) займає кілобайти замість
+        гігабайтів B-дерева й майже не гальмує запис. CONCURRENTLY — запис під час побудови не зупиняється;
+        на 190 млн рядків побудова читає всю таблицю один раз (хвилини)."""
+        if not self._is_pg:
+            return
+        pool = await self._pg()
+        async with pool.acquire() as conn:
+            valid = await conn.fetchval(
+                "SELECT i.indisvalid FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid "
+                "WHERE c.relname = $1", self.CREATED_AT_INDEX)
+            if valid:
+                self._created_at_index_ready = True
+                return
+            if valid is False:   # попередня побудова обірвалась — індекс лишився недійсним
+                await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {self.CREATED_AT_INDEX}", timeout=None)
+            log.info("Будую BRIN-індекс %s на missions(created_at) — запис не зупиняється", self.CREATED_AT_INDEX)
+            start = time.monotonic()
+            await conn.execute(f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {self.CREATED_AT_INDEX} "
+                               "ON missions USING brin (created_at) WITH (pages_per_range = 32)", timeout=None)
+            log.info("BRIN-індекс %s готовий за %.0f с", self.CREATED_AT_INDEX, time.monotonic() - start)
+            self._created_at_index_ready = True
 
     async def storage_bytes(self) -> Optional[int]:
         if not self._is_pg:

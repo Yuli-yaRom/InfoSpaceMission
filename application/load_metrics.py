@@ -1,7 +1,9 @@
 """Вимірювання швидкості запису: часовий ряд кожні INTERVAL секунд.
 
-Швидкість береться з лічильників генератора (рядки, підтверджені БД), а не з різниці count(*):
+Основна швидкість береться з лічильників генератора (рядки, підтверджені БД), а не з різниці count(*):
 так замір не навантажує кластер і не залежить від того, чи доступні всі вузли.
+Контрольна — від самої БД: count(*) рядків із created_at за останні DB_RATE_WINDOW с (BRIN-індекс,
+кілька мс). Обидві показуються поруч, тож видно, що лічильник застосунку не «малює» швидкість.
 Розмір БД (citus_total_relation_size — сума по всіх шардах) оновлюється рідше, раз на SIZE_EVERY с.
 """
 import asyncio
@@ -22,10 +24,12 @@ log = logging.getLogger(__name__)
 
 
 class MetricsRecorder(MetricsUseCase):
-    INTERVAL = 2.0
+    INTERVAL = 1.0
     SIZE_EVERY = 15.0
     LOG_EVERY = 10.0       # рядок INFO зі статистикою запису (config/logging.yaml)
-    MAX_SAMPLES = 30_000   # ~16 год при інтервалі 2 с
+    MAX_SAMPLES = 60_000   # ~16 год при інтервалі 1 с
+    DB_RATE_WINDOW = 10.0  # вікно count(*) за created_at
+    DB_RATE_LAG = 5.0      # вікно закінчується стільки секунд тому: пачки, що ще комітяться, не занижують
 
     def __init__(self, repo: MissionRepositoryPort, generator: GeneratorControlPort, ledger: WriteLedger,
                  interval: Optional[float] = None):
@@ -43,6 +47,12 @@ class MetricsRecorder(MetricsUseCase):
         self.counting = False
         self._log_prev: Optional[Dict[str, float]] = None
         self._log_t = 0.0
+        self.db_rate: Optional[float] = None
+        self.app_rate_same_window: Optional[float] = None
+        self._db_rate_task: Optional[asyncio.Task] = None
+        # (час, підтверджено БД) — щоб порахувати лічильник застосунку за те саме вікно, що й count(*)
+        self._inserted_hist: Deque[tuple] = deque(maxlen=int(120 / self.interval) + 10)
+        self._started_counters = generator.counters()
 
     def now_t(self) -> float:
         return round(time.monotonic() - self._t0, 3)
@@ -66,9 +76,46 @@ class MetricsRecorder(MetricsUseCase):
                 log.info("Розмір БД недоступний: %s", e)
         return self.db_size
 
+    async def refresh_db_rate(self) -> Optional[float]:
+        """Швидкість запису за самою БД. Вікно (now − LAG − WINDOW, now − LAG] за годинником БД; лічильник
+        застосунку береться за те саме вікно за годинником застосунку (обидва годинники — один хост)."""
+        n = await asyncio.wait_for(
+            self._repo.count_created_between(self.DB_RATE_LAG + self.DB_RATE_WINDOW, self.DB_RATE_LAG), timeout=10)
+        if n is None:
+            return None
+        self.db_rate = round(n / self.DB_RATE_WINDOW, 1)
+        self.app_rate_same_window = self._app_rate_between(self.DB_RATE_LAG + self.DB_RATE_WINDOW, self.DB_RATE_LAG)
+        log.debug("Швидкість за БД: %d рядків за %.0f с (%.1f/с), лічильник застосунку за те саме вікно %s/с",
+                  n, self.DB_RATE_WINDOW, self.db_rate, self.app_rate_same_window)
+        return self.db_rate
+
+    def _app_rate_between(self, older_s: float, newer_s: float) -> Optional[float]:
+        now = time.time()
+
+        def at(ago: float) -> Optional[float]:
+            older = [v for t, v in self._inserted_hist if t <= now - ago]
+            return older[-1] if older else None
+
+        a, b = at(older_s), at(newer_s)
+        return None if a is None or b is None else round((b - a) / (older_s - newer_s), 1)
+
+    def _kick_db_rate(self) -> None:
+        if self._db_rate_task is not None and not self._db_rate_task.done():
+            return   # попередній замір ще йде (напр. вузол не відповідає) — не накопичуємо запити
+
+        async def run() -> None:
+            try:
+                await self.refresh_db_rate()
+            except Exception as e:  # noqa: BLE001 — напр. воркер вимкнено: count по всіх шардах неможливий
+                self.db_rate = None
+                log.debug("Швидкість за БД недоступна: %s", type(e).__name__)
+        self._db_rate_task = asyncio.create_task(run())
+
     async def sample_once(self) -> MetricSampleDTO:
         now = time.monotonic()
         cur = self._gen.counters()
+        self._inserted_hist.append((time.time(), cur["inserted"]))
+        self._kick_db_rate()
         await self.refresh_size()
         if self._prev is None:
             dt, prev = None, None
@@ -90,7 +137,8 @@ class MetricsRecorder(MetricsUseCase):
             insert_rate=rate("inserted"), update_rate=rate("updated"), delete_rate=rate("deleted"),
             sql_batch_ms=avg("sql_ms_sum", "sql_batches"), es_batch_ms=avg("es_ms_sum", "es_batches"),
             pending=int(cur["pending"]), total_rows=self._ledger.total(), db_size_bytes=self.db_size,
-            target_rate=None if s.max_speed else float(s.docs_per_second), state=self._gen.status().state)
+            target_rate=None if s.max_speed else float(s.docs_per_second), state=self._gen.status().state,
+            generate_rate=rate("generated"), db_insert_rate=self.db_rate)
         self._prev, self._prev_t = cur, now
         if dt is not None:   # перша точка — лише база для різниць
             self._samples.append(sample)
@@ -116,10 +164,16 @@ class MetricsRecorder(MetricsUseCase):
     # ---------- MetricsUseCase ----------
     async def stats(self) -> StatsDTO:
         last = self._samples[-1] if self._samples else None
+        cur, base = self._gen.counters(), self._started_counters
         return StatsDTO(total_documents=self._ledger.total(), counted_at=self._ledger.counted_at,
                         counting=self.counting,
                         insert_rate=last.insert_rate if last else 0.0, pending=self._gen.status().pending,
-                        db_size_bytes=self.db_size, generator_state=self._gen.status().state)
+                        db_size_bytes=self.db_size, generator_state=self._gen.status().state,
+                        generated_total=int(cur["generated"] - base["generated"]),
+                        saved_total=int(cur["inserted"] - base["inserted"]),
+                        generated_rate=last.generate_rate if last else 0.0,
+                        db_insert_rate=self.db_rate, app_rate_same_window=self.app_rate_same_window,
+                        db_rate_window_s=self.DB_RATE_WINDOW, db_rate_lag_s=self.DB_RATE_LAG)
 
     async def recount(self) -> StatsDTO:
         """Точний count(*) на момент зрізу; запис під час підрахунку не зупиняється

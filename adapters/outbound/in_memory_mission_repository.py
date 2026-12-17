@@ -4,7 +4,9 @@ Redis-адаптери, тому вибір робиться лише в app.py.
 import html
 import random
 import re
-from typing import AsyncIterator, Dict, List, Optional
+import time
+from collections import deque
+from typing import AsyncIterator, Deque, Dict, List, Optional, Tuple
 
 from adapters.outbound.reference_data import AGENCIES, ASTRONAUTS, BODIES
 from application.mission_ports import (
@@ -29,16 +31,28 @@ def _match(m: MissionDTO, f: MissionFilter) -> bool:
 class InMemoryMissionRepository(MissionRepositoryPort):
     def __init__(self):
         self._items: Dict[str, MissionDTO] = {}
+        self._created: Deque[Tuple[float, int]] = deque(maxlen=100_000)   # (час вставки, рядків)
+
+    def _mark_created(self, n: int) -> None:
+        if n:
+            self._created.append((time.time(), n))
+
+    async def count_created_between(self, older_s: float, newer_s: float) -> Optional[int]:
+        now = time.time()
+        return sum(n for t, n in self._created if now - older_s < t <= now - newer_s)
 
     def all(self) -> List[MissionDTO]:
         return list(self._items.values())
 
     async def save(self, mission: MissionDTO) -> None:
+        self._mark_created(int(mission.id not in self._items))
         self._items[mission.id] = mission
 
     async def save_many(self, missions: List[MissionDTO]) -> None:
+        before = len(self._items)
         for m in missions:
             self._items[m.id] = m
+        self._mark_created(len(self._items) - before)
 
     async def find_by_id(self, mission_id: str) -> Optional[MissionDTO]:
         return self._items.get(mission_id)
@@ -77,6 +91,7 @@ class InMemoryMissionRepository(MissionRepositoryPort):
             if m.id in self._items and not idempotent:
                 raise ValueError(f"duplicate key id={m.id}")
             self._items.setdefault(m.id, m)
+        self._mark_created(len(self._items) - before)
         return len(self._items) - before
 
     async def update_status(self, ids: List[str], status: str) -> int:
@@ -170,7 +185,7 @@ class InMemoryMissionSearch(MissionSearchPort):
     async def update_status_by_filter(self, flt: MissionFilter, status: str) -> None:
         await self.update_status([m.id for m in self._items.values() if _match(m, flt)], status)
 
-    async def delete_ids(self, ids: List[str]) -> None:
+    async def delete_ids(self, ids: List[str], wait_visible: bool = False) -> None:
         for i in ids:
             self._items.pop(i, None)
 

@@ -121,7 +121,8 @@
   <h1>InfoSpaceMission</h1>
   <div class="stats">
     <div class="stat"><b id="stat-total">–</b><span>рядків у БД</span></div>
-    <div class="stat"><b id="stat-rate">–</b><span>записано рядків/с</span></div>
+    <div class="stat" title="Згенеровано джерелом (генератором) і збережено в БД — від старту застосунку"><b id="stat-flow">–</b><span>згенеровано / збережено</span></div>
+    <div class="stat"><b id="stat-rate">–</b><span id="stat-rate-sub">записано рядків/с</span></div>
     <div class="stat"><b id="stat-size">–</b><span>розмір БД (усі вузли)</span></div>
     <div class="stat"><span id="stat-state" class="state paused">–</span><span id="stat-pending">генератор</span></div>
   </div>
@@ -383,7 +384,9 @@
         </div>
       </div>
       <div class="chart-title">Записано рядків за секунду</div>
-      <p class="chart-sub">Пунктир — задана швидкість генератора (у режимі «максимум» її немає). Точка кожні 2 с.</p>
+      <p class="chart-sub">Синя — лічильник застосунку (рядки, підтверджені БД). Жовта — контроль від самої БД:
+        <code>count(*)</code> рядків за <code>created_at</code> у вікні 10 с (BRIN-індекс), показана в середині
+        свого вікна. Пунктир — задана швидкість генератора (у режимі «максимум» її немає). Точка щосекунди.</p>
       <div id="chart-rate"></div>
       <div class="grid-2">
         <div>
@@ -626,7 +629,7 @@ $('add-form').addEventListener('submit', async (e) => {
   loadMissions(); refreshStats();
 });
 
-// ---- Статистика в шапці (раз на 2 с) ----
+// ---- Статистика в шапці (щосекунди) ----
 // Кількість рядків — лічильник застосунку (без count(*) щосекунди: на десятках ГБ він сам навантажував би БД)
 const STATE_UA = { running: 'пише', partial: 'пише частково', paused: 'пауза', retrying: 'повторює запис' };
 async function refreshStats() {
@@ -636,12 +639,20 @@ async function refreshStats() {
     $('stat-total').textContent = s.counted_at ? s.total_documents.toLocaleString('uk') : 'рахується…';
     $('stat-total').title = s.counting ? 'Іде точний підрахунок (count) — запис при цьому не зупиняється' : '';
     $('stat-rate').textContent = Math.round(s.insert_rate).toLocaleString('uk');
+    $('stat-flow').textContent = `${s.generated_total.toLocaleString('uk')} / ${s.saved_total.toLocaleString('uk')}`;
+    // Контроль від самої БД: count(*) за created_at за вікно в 10 с, що закінчилось 5 с тому
+    const sub = $('stat-rate-sub');
+    sub.textContent = s.db_insert_rate == null ? 'записано рядків/с'
+      : `записано рядків/с · за БД ${Math.round(s.db_insert_rate).toLocaleString('uk')}`;
+    sub.title = s.db_insert_rate == null ? 'Швидкість за БД недоступна (індекс ще будується або вузол недоступний)'
+      : `count(*) рядків із created_at за ${s.db_rate_window_s} с, що закінчились ${s.db_rate_lag_s} с тому: ` +
+        `${s.db_insert_rate} р/с; лічильник застосунку за те саме вікно: ${s.app_rate_same_window ?? '–'} р/с`;
     $('stat-size').textContent = Charts.fmtBytes(s.db_size_bytes);
     const st = $('stat-state'); st.className = 'state ' + s.generator_state; st.textContent = STATE_UA[s.generator_state] || s.generator_state;
     $('stat-pending').textContent = s.pending ? `у буфері ${s.pending.toLocaleString('uk')}` : 'генератор';
   } catch (_) {}
 }
-setInterval(refreshStats, 2000);
+setInterval(refreshStats, 1000);
 
 loadMissions(); refreshStats();
 // ================= Пошук (п. 15): Elasticsearch + кеш Redis =================

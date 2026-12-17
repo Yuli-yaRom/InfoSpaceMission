@@ -130,6 +130,14 @@ class MissionRepositoryPort(ABC):
     async def delete_all(self) -> None:
         """Повне видалення (TRUNCATE): миттєво звільняє місце на диску."""
 
+    async def count_created_between(self, older_s: float, newer_s: float) -> Optional[int]:
+        """Скільки рядків БД вставила в проміжку (now() − older_s, now() − newer_s] за власним годинником
+        (created_at). Швидкість запису, виміряна самою БД, а не лічильником застосунку. None — не вміє."""
+        return None
+
+    async def ensure_created_at_index(self) -> None:
+        """Індекс, з яким count_created_between не сканує всю таблицю (для БД; в пам'яті не потрібен)."""
+
     @abstractmethod
     async def storage_bytes(self) -> Optional[int]:
         """Розмір таблиці з індексами на всіх вузлах (None — невідомо/недоступно)."""
@@ -206,7 +214,9 @@ class MissionSearchPort(ABC):
     async def update_status_by_filter(self, flt: MissionFilter, status: str) -> None: ...
 
     @abstractmethod
-    async def delete_ids(self, ids: List[str]) -> None: ...
+    async def delete_ids(self, ids: List[str], wait_visible: bool = False) -> None:
+        """wait_visible — повернутись, лише коли видалення вже видно пошуку (для видалення людиною з UI/API;
+        генератору чекати не треба)."""
 
     @abstractmethod
     async def delete_by_filter(self, flt: MissionFilter) -> str:

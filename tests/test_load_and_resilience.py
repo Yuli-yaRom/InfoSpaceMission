@@ -410,3 +410,45 @@ def test_deletes_are_held_during_count():
         assert gen.deleted > before
 
     asyncio.run(scenario())
+
+
+def test_write_rate_measured_by_db_matches_app_counter():
+    """Контрольна швидкість від самої БД (count за created_at) збігається з лічильником застосунку
+    за те саме вікно; шапка показує, скільки згенеровано й скільки з того збережено."""
+    async def scenario():
+        repo = InMemoryMissionRepository()
+        gen, ledger = _generator(repo, docs_per_second=2000, batch_size=200, index_search=False)
+        rec = MetricsRecorder(repo, gen, ledger, interval=0.1)
+        rec.DB_RATE_WINDOW, rec.DB_RATE_LAG = 1.0, 0.3
+        gen_task = asyncio.create_task(gen.run())
+        rec_task = asyncio.create_task(rec.run())
+        await asyncio.sleep(2.0)
+        db_rate = await rec.refresh_db_rate()
+        stats = await rec.stats()
+        gen_task.cancel()
+        rec_task.cancel()
+        assert db_rate and db_rate > 500
+        assert stats.app_rate_same_window and abs(db_rate - stats.app_rate_same_window) <= 0.25 * db_rate
+        assert stats.db_insert_rate == db_rate and stats.db_rate_window_s == 1.0
+        assert stats.generated_total >= stats.saved_total > 0
+        assert rec.samples()[-1].generate_rate > 0
+
+    asyncio.run(scenario())
+
+
+def test_db_rate_is_none_when_db_cannot_measure():
+    class NoClock(InMemoryMissionRepository):
+        async def count_created_between(self, older_s, newer_s):
+            raise ConnectionError("worker down")
+
+    async def scenario():
+        repo = NoClock()
+        gen, ledger = _generator(repo, docs_per_second=0)
+        rec = MetricsRecorder(repo, gen, ledger, interval=0.05)
+        rec.db_rate = 12.0
+        task = asyncio.create_task(rec.run())
+        await asyncio.sleep(0.3)
+        task.cancel()
+        assert rec.db_rate is None and (await rec.stats()).db_insert_rate is None   # не старе число
+
+    asyncio.run(scenario())

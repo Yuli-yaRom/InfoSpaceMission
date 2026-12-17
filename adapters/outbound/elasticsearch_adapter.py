@@ -150,9 +150,11 @@ class ElasticsearchMissionSearchAdapter(MissionSearchPort):
             wait_for_completion=False,
             script={"source": "ctx._source.status = params.s", "params": {"s": status}})
 
-    async def delete_ids(self, ids: List[str]) -> None:
+    async def delete_ids(self, ids: List[str], wait_visible: bool = False) -> None:
         actions = ({"_op_type": "delete", "_index": self._index, "_id": i} for i in ids)
-        await async_bulk(self._es, actions, raise_on_error=False)
+        # wait_for: інакше пошук ще ~1 с бачить видалену місію, і перший такий запит знову кладе її в
+        # щойно очищений кеш Redis на 5 хв
+        await async_bulk(self._es, actions, raise_on_error=False, refresh="wait_for" if wait_visible else False)
 
     async def delete_by_filter(self, flt: MissionFilter) -> str:
         # Мільйони документів видаляються довго — запускаємо задачу у фоні й не тримаємо HTTP-запит
