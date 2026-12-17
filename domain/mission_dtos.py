@@ -244,6 +244,10 @@ class MetricSampleDTO(BaseModel):
     db_size_bytes: Optional[int] = None
     target_rate: Optional[float] = None    # None — режим «максимум»
     state: str = "running"
+    # Запис по вузлах: рядків/с, підтверджених кожним вузлом, і скільки рядків чекає в черзі вузла.
+    # Демонстрація відмови: швидкість живих вузлів не змінюється, черга вимкненого росте
+    node_rates: Dict[str, float] = {}
+    node_queued: Dict[str, int] = {}
     generate_rate: float = 0.0             # рядків/с, які згенерувало джерело (до запису в БД)
     # Швидкість за самою БД (count за created_at) — останній замір; стосується вікна, що закінчилось
     # db_rate_lag_s с тому, тож на графіку малюється зі зсувом

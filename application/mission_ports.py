@@ -341,6 +341,10 @@ class GeneratorControlPort(ABC):
     def batch_latencies_since(self, t_monotonic: float) -> List[float]:
         """Час запису кожної пачки (мс) з моменту t (для перцентилів у замірі)."""
 
+    def node_counters(self) -> Dict[str, int]:
+        """Підтверджено записаних рядків окремо по вузлах (кумулятивно). Порожньо — без поділу за вузлами."""
+        return {}
+
     @abstractmethod
     def quiesced(self, timeout: float = 30.0) -> AsyncContextManager[None]:
         """Тимчасово зупинити нові операції з БД. Якщо поточні не завершились за timeout —

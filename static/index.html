@@ -487,6 +487,17 @@ docker compose exec citus-coordinator psql -U space -c "TRUNCATE missions"</code
     </div>
 
     <div class="card">
+      <h3 style="margin:0 0 8px">Запис по вузлах</h3>
+      <p class="chart-sub">Скільки рядків/с підтверджує кожен вузол і скільки рядків чекає в черзі вузла. Вимкніть
+        воркер: його лінія падає до нуля, а черга росте; лінії інших вузлів лишаються на тому ж рівні — вони
+        пишуть, як і раніше. Після повернення вузла черга дописується (сплеск його лінії) і спадає до нуля.</p>
+      <div class="chart-title">Записано рядків/с по вузлах</div>
+      <div id="chart-node-rate"></div>
+      <div class="chart-title">У черзі вузла, рядків</div>
+      <div id="chart-node-queue"></div>
+    </div>
+
+    <div class="card">
       <h3 style="margin:0 0 8px">Запобіжники (circuit breaker)</h3>
       <div class="table-wrap">
         <table class="static">

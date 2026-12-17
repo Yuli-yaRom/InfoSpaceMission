@@ -155,3 +155,30 @@ def test_restart_while_node_down_restores_queue_without_duplicates(tmp_path):
         assert len({m.id for m in repo.all()}) == generated
 
     asyncio.run(scenario())
+
+
+def test_metrics_show_per_node_rates_dead_node_zero_and_its_queue_growing():
+    """Демонстрація на захисті: швидкість живих вузлів не падає, черга вимкненого росте."""
+    from application.load_metrics import MetricsRecorder
+
+    async def scenario():
+        repo = NodeFlakyRepo()
+        gen, ledger = _generator(repo, repo.cluster, docs_per_second=3000, batch_size=300, writers=3)
+        rec = MetricsRecorder(repo, gen, ledger, interval=0.2)
+        task = asyncio.create_task(gen.run())
+        rec_task = asyncio.create_task(rec.run())
+        await asyncio.sleep(1.0)
+        healthy = rec.samples()[-1].node_rates
+        repo.down = {NODE}
+        await asyncio.sleep(1.2)
+        down = rec.samples()[-1]
+        rec_task.cancel()
+        await _drain(gen, task)
+        return healthy, down
+
+    healthy, down = asyncio.run(scenario())
+    others = sorted(set(healthy) - {NODE})
+    assert NODE in healthy and len(others) == 2 and all(v > 0 for v in healthy.values())
+    assert down.node_rates[NODE] == 0 and down.node_queued[NODE] > 0
+    for node in others:
+        assert down.node_rates[node] > 0.5 * healthy[node]        # живі вузли пишуть, як і раніше

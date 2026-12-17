@@ -90,11 +90,12 @@ class _Batch:
 
 class _Group:
     """Частина пачки, що належить одному вузлу."""
-    __slots__ = ("rows", "batch")
+    __slots__ = ("rows", "batch", "node")
 
-    def __init__(self, rows: List[MissionDTO], batch: _Batch):
+    def __init__(self, rows: List[MissionDTO], batch: _Batch, node: str = ""):
         self.rows = rows
         self.batch = batch
+        self.node = node
 
 
 ALL_NODES = "БД"   # вузол «уся БД»: без WriteRouterPort пачка пишеться цілком
@@ -159,6 +160,7 @@ class FakeGeneratorAdapter(GeneratorControlPort):
         # Лічильники (кумулятивні; MetricsRecorder рахує різниці між знімками)
         self.generated = 0
         self.inserted = 0
+        self.inserted_by_node: Dict[str, int] = {}   # підтверджено записаних — окремо по вузлах
         self.updated = 0
         self.deleted = 0
         self.bulk_updates = 0
@@ -234,6 +236,9 @@ class FakeGeneratorAdapter(GeneratorControlPort):
 
     def batch_latencies_since(self, t_monotonic: float) -> List[float]:
         return [ms for t, ms in self.batch_latencies if t >= t_monotonic]
+
+    def node_counters(self) -> Dict[str, int]:
+        return dict(self.inserted_by_node)
 
     # ---------- Пауза записів на час точного підрахунку ----------
     @asynccontextmanager
@@ -429,7 +434,7 @@ class FakeGeneratorAdapter(GeneratorControlPort):
         groups = await self._split_by_node(idx, batch)
         batch.outstanding = len(groups)
         # Частини пишуться паралельно: повільний чи недоступний вузол не затримує інші
-        await asyncio.gather(*(self._write_group(node, _Group(rows, batch)) for node, rows in groups.items()))
+        await asyncio.gather(*(self._write_group(node, _Group(rows, batch, node)) for node, rows in groups.items()))
 
     async def _split_by_node(self, idx: int, batch: _Batch) -> Dict[str, List[MissionDTO]]:
         if self._router is None:
@@ -566,6 +571,7 @@ class FakeGeneratorAdapter(GeneratorControlPort):
     def _written(self, groups: List[_Group], timing) -> None:
         for g in groups:
             self.inserted += len(g.rows)
+            self.inserted_by_node[g.node] = self.inserted_by_node.get(g.node, 0) + len(g.rows)
             self._ids.add([m.id for m in g.rows])
             g.batch.outstanding -= 1
             if g.batch.outstanding == 0:   # усі частини пачки записані — копія на диску більше не потрібна

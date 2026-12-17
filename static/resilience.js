@@ -138,7 +138,40 @@
     loadEvents();
   });
 
-  const refresh = () => { loadNodes(); loadGen(); loadBreakers(); loadEvents(); };
+  // ---- Запис по вузлах: ті самі точки, що й графіки «Навантаження» (/api/metrics), останні 10 хв ----
+  let nodeSamples = [], nodeBusy = false;
+  const NODE_WINDOW_S = 600;
+  async function loadNodeRates() {
+    if (nodeBusy) return;
+    nodeBusy = true;
+    try {
+      const since = nodeSamples.length ? nodeSamples[nodeSamples.length - 1].t : undefined;
+      const fresh = await (await fetch('/api/metrics' + (since !== undefined ? '?since=' + since : ''))).json();
+      nodeSamples = nodeSamples.concat(fresh);
+      const last = nodeSamples.length ? nodeSamples[nodeSamples.length - 1].t : 0;
+      nodeSamples = nodeSamples.filter(s => s.t >= last - NODE_WINDOW_S);
+    } catch (_) {
+    } finally { nodeBusy = false; }
+    drawNodeRates();
+  }
+  function drawNodeRates() {
+    if (typeof Charts === 'undefined') return;
+    const last = nodeSamples.length ? nodeSamples[nodeSamples.length - 1] : null;
+    const clock = (t) => last ? new Date(new Date(last.at).getTime() - (last.t - t) * 1000)
+      .toLocaleTimeString('uk', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
+    const nodes = [...new Set(nodeSamples.flatMap(s => Object.keys(s.node_rates || {})))].sort();
+    const color = (i) => `var(--series-${(i % 8) + 1})`;
+    const rate = nodes.map((n, i) => ({ name: n, color: color(i),
+      points: nodeSamples.map(s => [s.t, (s.node_rates || {})[n] ?? null]) }));
+    const queue = nodes.map((n, i) => ({ name: n, color: color(i),
+      points: nodeSamples.map(s => [s.t, (s.node_queued || {})[n] ?? 0]) }));
+    const num = (v) => Math.round(v).toLocaleString('uk');
+    Charts.lineChart($('chart-node-rate'), { series: rate, xFmt: clock, yFmt: num, height: 200, label: 'Запис по вузлах',
+      empty: 'Немає запису по вузлах (генератор на паузі або без Citus)' });
+    Charts.lineChart($('chart-node-queue'), { series: queue, xFmt: clock, yFmt: num, height: 160, label: 'Черги вузлів' });
+  }
+
+  const refresh = () => { loadNodes(); loadGen(); loadBreakers(); loadEvents(); loadNodeRates(); };
   document.querySelector('#tabs button[data-tab="resilience"]').addEventListener('click', refresh);
   setInterval(() => { if (tabActive()) refresh(); }, 2000);
 })();
