@@ -93,7 +93,7 @@ services:
       TOPOLOGY_NAME: "1 вузол"
       BENCHMARK_FILE: /app/logs/benchmarks.jsonl
       GENERATOR_RATE: "100"
-      GENERATOR_BUFFER: "100000"
+      GENERATOR_BUFFER: ${GENERATOR_BUFFER:-100000}   # у .env можна менше — для демонстрації переповнення
       SPOOL_DIR: /app/spool   # незаписаний буфер і черга доіндексації (docs/resilience.md)
       GRACEFUL_TIMEOUT_S: "20"   # плавна зупинка: дописати буфер після SIGTERM (менше за stop_grace_period)
       # Логи: рівні — config/logging.yaml (змонтовано нижче, зміна → `docker compose restart app`);
