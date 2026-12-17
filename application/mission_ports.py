@@ -6,7 +6,7 @@ from domain.mission_dtos import (
     AstronautDTO, AstronautMissionsPageDTO, AstronautProfileDTO, AstronautSearchResultDTO, BenchmarkRunDTO, BenchmarkStartRequest, ClusterEventDTO, DeleteResultDTO, ExplainDTO,
     GeneratorSettingsDTO, GeneratorSettingsPatch, GeneratorStatusDTO, MapReduceResultDTO, MissionDetailsDTO,
     MetricSampleDTO, MissionCreateRequest, MissionDTO, MissionFilter, MissionPageDTO,
-    NodeHealthDTO, OverflowActionResultDTO, RecentQueryDTO, ResilienceCheckDTO, ResilienceSnapshotDTO, SearchPageDTO,
+    NodeHealthDTO, OverflowActionResultDTO, ShutdownSummaryDTO, RecentQueryDTO, ResilienceCheckDTO, ResilienceSnapshotDTO, SearchPageDTO,
     SearchResultDTO, ShadowReadSettingsDTO, ShadowReadSettingsPatch, ShadowReadStatusDTO, ShardDistributionDTO,
     StatsDTO, VacuumResultDTO,
 )
@@ -344,6 +344,10 @@ class GeneratorControlPort(ABC):
     def node_counters(self) -> Dict[str, int]:
         """Підтверджено записаних рядків окремо по вузлах (кумулятивно). Порожньо — без поділу за вузлами."""
         return {}
+
+    async def shutdown(self, timeout: float) -> Optional[ShutdownSummaryDTO]:
+        """Плавна зупинка: перестати генерувати й дописати буфер (не довше timeout с)."""
+        return None
 
     async def overflow_action(self, action: str, node: str, confirm: bool = False) -> OverflowActionResultDTO:
         """Рішення адміністратора про чергу вузла: clear | disk | redistribute (див. FakeGeneratorAdapter)."""

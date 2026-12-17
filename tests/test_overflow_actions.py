@@ -71,7 +71,8 @@ def test_alert_warning_then_full_with_node_and_actions(tmp_path):
         assert gen.memory_pending <= LIMIT                      # backpressure тримає межу
         warns = [m for lvl, m in events if "Черга заповнена" in m]
         fulls = [m for lvl, m in events if "Черга повна" in m]
-        assert len(warns) == 1 and len(fulls) == 1 and NODE in fulls[0]   # раз за епізод
+        # «Заповнена на 80 %» може й не з'явитися, якщо між перевірками черга перескочила одразу в «повна»
+        assert len(warns) <= 1 and len(fulls) == 1 and NODE in fulls[0] and "запис, у його черзі" in fulls[0]
         await _finish(gen, repo, task)
         assert gen.status().overflow is None and any("Черга звільнилась" in m for _, m in events)
         _invariant(gen)
@@ -193,3 +194,14 @@ def test_rest_overflow_errors():
         r = c.post("/api/generator/overflow", json={"action": "boom", "node": "x"})
         assert r.status_code == 422
         assert c.get("/api/generator").json()["overflow"] is None
+
+
+def test_alert_once_per_episode_with_hysteresis(tmp_path):
+    repo = NodeFlakyRepo()
+    gen, _, _, events = _gen(repo, tmp_path)
+    for used in (1000, 2500, 2300, 1900, 2950, 2500, 2950, 2000, 1700, 2500):
+        gen._queued_rows = used
+        gen._check_overflow()
+    levels = [m.split(" ")[1] for _, m in events]
+    # 2500 → warning; 1900 ще не знімає (поріг 60 %); 2950 → full один раз; 1700 → знято; 2500 → новий епізод
+    assert levels == ["заповнена", "повна", "звільнилась", "заповнена"]

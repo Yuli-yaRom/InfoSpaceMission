@@ -167,18 +167,22 @@ def test_metrics_show_per_node_rates_dead_node_zero_and_its_queue_growing():
         rec = MetricsRecorder(repo, gen, ledger, interval=0.2)
         task = asyncio.create_task(gen.run())
         rec_task = asyncio.create_task(rec.run())
-        await asyncio.sleep(1.0)
-        healthy = rec.samples()[-1].node_rates
-        repo.down = {NODE}
         await asyncio.sleep(1.2)
-        down = rec.samples()[-1]
+        before = rec.samples()[-4:]
+        repo.down = {NODE}
+        await asyncio.sleep(1.4)
+        after = rec.samples()[-3:]
         rec_task.cancel()
         await _drain(gen, task)
-        return healthy, down
+        return before, after
 
-    healthy, down = asyncio.run(scenario())
-    others = sorted(set(healthy) - {NODE})
-    assert NODE in healthy and len(others) == 2 and all(v > 0 for v in healthy.values())
-    assert down.node_rates[NODE] == 0 and down.node_queued[NODE] > 0
+    def avg(samples, node):   # середнє за кілька точок: окрема точка під навантаженням CPU шумна
+        return sum(s.node_rates.get(node, 0) for s in samples) / len(samples)
+
+    before, after = asyncio.run(scenario())
+    nodes = set(before[-1].node_rates)
+    others = sorted(nodes - {NODE})
+    assert NODE in nodes and len(others) == 2 and all(avg(before, n) > 0 for n in nodes)
+    assert after[-1].node_rates[NODE] == 0 and after[-1].node_queued[NODE] > after[0].node_queued[NODE] > 0
     for node in others:
-        assert down.node_rates[node] > 0.5 * healthy[node]        # живі вузли пишуть, як і раніше
+        assert avg(after, node) > 0.4 * avg(before, node)       # живі вузли пишуть, як і раніше

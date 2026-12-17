@@ -66,6 +66,9 @@ SEARCH_CACHE_TTL = int(os.getenv("SEARCH_CACHE_TTL", "300"))
 # Запобіжники: після стількох помилок підряд залежність вважається недоступною на BREAKER_OPEN_S секунд
 BREAKER_FAILURES = int(os.getenv("BREAKER_FAILURES", "3"))
 BREAKER_OPEN_S = float(os.getenv("BREAKER_OPEN_S", "15"))
+# Плавна зупинка: скільки секунд дописувати буфер генератора після SIGTERM (stop_grace_period у
+# docker-compose має бути більшим, інакше Docker завершить процес примусово)
+GRACEFUL_TIMEOUT_S = float(os.getenv("GRACEFUL_TIMEOUT_S", "20"))
 
 
 async def _retry(name: str, fn: Callable, attempts: int = 30, delay: float = 2.0):
@@ -263,9 +266,16 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
         if run_generator:
             tasks.append(asyncio.create_task(generator.run()))
         yield
+        # Плавна зупинка: спершу генератор дописує буфер (решта лишається на диску), потім усе інше
+        await benchmarks.stop()
+        resilience.log_event("info", f"Зупинка застосунку: дописуємо буфер (не довше {GRACEFUL_TIMEOUT_S:.0f} с)")
+        try:
+            await generator.shutdown(GRACEFUL_TIMEOUT_S)
+        except Exception as e:  # noqa: BLE001 — зупинка не має зриватись; буфер лишається на диску
+            log.warning("Плавна зупинка генератора не вдалася: %s", e)
         for t in tasks:
             t.cancel()
-        await benchmarks.stop()
+        await asyncio.wait(tasks, timeout=5)
         for step in shutdown:
             await step()
 
@@ -315,4 +325,6 @@ if __name__ == "__main__":
 
     configure_logging()
     # log_config=None: uvicorn не перезаписує наші налаштування, його логи йдуть через ті самі обробники
-    uvicorn.run("app:app", host="0.0.0.0", port=8000, log_config=None)
+    # timeout_graceful_shutdown: після SIGTERM не чекати відкритих HTTP-з'єднань довше 5 с — далі плавна
+    # зупинка генератора (GRACEFUL_TIMEOUT_S) і закриття пулів
+    uvicorn.run("app:app", host="0.0.0.0", port=8000, log_config=None, timeout_graceful_shutdown=5)

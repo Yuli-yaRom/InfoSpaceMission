@@ -37,7 +37,7 @@ from application.mission_services import MissionCommandService
 from application.write_ledger import now_iso
 from domain.mission_dtos import (
     CrewAssignmentDTO, GeneratorSettingsDTO, GeneratorSettingsPatch, GeneratorStatusDTO, MissionDTO, MissionFilter,
-    OverflowActionResultDTO, OverflowAlertDTO,
+    OverflowActionResultDTO, OverflowAlertDTO, ShutdownSummaryDTO,
 )
 
 log = logging.getLogger(__name__)
@@ -104,6 +104,11 @@ class _Group:
 
 
 ALL_NODES = "БД"   # вузол «уся БД»: без WriteRouterPort пачка пишеться цілком
+
+
+def _n(x: int) -> str:
+    """12 345 — число з пробілами між тисячами (для повідомлень)."""
+    return f"{x:,}".replace(",", " ")
 
 
 class _IdPool:
@@ -200,8 +205,10 @@ class FakeGeneratorAdapter(GeneratorControlPort):
         self._overflow_level: Optional[str] = None
         self._overflow_since: Optional[float] = None
         self._overflow_since_iso: Optional[str] = None
+        self._overflow_full_told = False
         self._auto_task: Optional[asyncio.Task] = None
         self._auto_at = 0.0
+        self._stopping = False                          # плавна зупинка: нові рядки не генеруються
 
         self._gate: Optional[asyncio.Event] = None      # закрито — нові операції з БД чекають
         self._work: Optional[asyncio.Event] = None      # у буфері з'явилась пачка
@@ -296,6 +303,32 @@ class FakeGeneratorAdapter(GeneratorControlPort):
         finally:
             self._hold_deletes -= 1
 
+    # ---------- Плавна зупинка ----------
+    async def shutdown(self, timeout: float) -> ShutdownSummaryDTO:
+        """Зупинка застосунку (SIGTERM): джерело більше не генерує рядків, а записувачі й черги вузлів
+        дописують те, що вже в пам'яті, — не довше timeout секунд. Що не встигло, лишається в копії
+        буфера на диску (дописується після старту), вивантажене на диск і missions_overflow — там само."""
+        self._stopping = True
+        start, written0 = time.monotonic(), self.inserted
+        left0 = self.memory_pending
+        if left0:
+            log.info("Зупинка: дописуємо %d рядків із пам'яті (не довше %.0f с)", left0, timeout)
+        while self.memory_pending > 0 and time.monotonic() - start < timeout:
+            await asyncio.sleep(0.05)
+        left = self.memory_pending
+        journal_ok = self._journal is not None and not self._journal_failed
+        res = ShutdownSummaryDTO(written=self.inserted - written0, left_in_memory=left, journal_ok=journal_ok,
+                                 spilled=sum(self._spilled_rows.values()), staged=sum(self._staged_rows.values()),
+                                 seconds=round(time.monotonic() - start, 1), timed_out=left > 0)
+        extra = (f"; вивантажено на диск {res.spilled}" if res.spilled else "") + \
+                (f"; у missions_overflow {res.staged}" if res.staged else "")
+        if left and not journal_ok:
+            log.error("Зупинка за %.1f с: дописано %d, лишилось %d рядків БЕЗ копії на диску — їх буде втрачено%s",
+                      res.seconds, res.written, left, extra)
+        else:
+            log.info("Зупинка за %.1f с: дописано %d, лишилось на диску %d%s", res.seconds, res.written, left, extra)
+        return res
+
     # ---------- Робочі цикли ----------
     def _ensure_events(self) -> None:
         if self._gate is None:
@@ -373,6 +406,9 @@ class FakeGeneratorAdapter(GeneratorControlPort):
         while True:
             self._sync_writers()
             self._check_overflow()
+            if self._stopping:   # плавна зупинка: записувачі працюють далі, нових рядків немає
+                await asyncio.sleep(self.TICK)
+                continue
             s = self._s
             if s.max_speed:
                 # Тримаємо в буфері ~2 пачки на записувача: БД завжди має роботу,
@@ -408,6 +444,8 @@ class FakeGeneratorAdapter(GeneratorControlPort):
                     self._enqueue(n, s.batch_size)
 
     def _enqueue(self, n: int, batch_size: int) -> None:
+        if self._stopping:   # зупинка почалась, поки продюсер чекав
+            return
         # Дозаповнюємо останню пачку, якщо записувачі її ще не взяли (менше дрібних пачок)
         if self._queue and len(self._queue[-1].rows) < batch_size and not self._queue[-1].restored:
             last = self._queue[-1]
@@ -674,6 +712,7 @@ class FakeGeneratorAdapter(GeneratorControlPort):
     # ---------- Переповнення черги: сповіщення адміністратору й три дії ----------
     WARN_AT = 0.8       # частка buffer_limit: сповіщення «черга заповнюється»
     FULL_AT = 0.98      # «черга повна»: джерело вже пригальмовано
+    CLEAR_AT = 0.6      # сповіщення знімається лише нижче цієї частки — без «мигання» біля 80 %
     AUTO_EVERY_S = 5.0  # автоматична дія (політика disk / redistribute) — не частіше
 
     def _overflow_node(self) -> Tuple[Optional[str], int]:
@@ -695,21 +734,26 @@ class FakeGeneratorAdapter(GeneratorControlPort):
     def _check_overflow(self) -> None:
         used, limit = self.memory_pending, self.buffer_limit
         level = "full" if used >= limit * self.FULL_AT else "warning" if used >= limit * self.WARN_AT else None
-        if level != self._overflow_level:
+        if level is None and self._overflow_level is not None and used >= limit * self.CLEAR_AT:
+            level = "warning"
+        prev = self._overflow_level
+        if level != prev:
             node, rows = self._overflow_node()
-            where = (f": вузол {node} не приймає запис, у його черзі {rows:,} рядків".replace(",", " ") if node
+            where = (f": вузол {node} не приймає запис, у його черзі {_n(rows)} рядків" if node
                      else ": координатор недоступний або БД не встигає за джерелом")
             if level is None:
                 self.on_event("ok", "Черга звільнилась — переповнення немає")
                 self._overflow_since = self._overflow_since_iso = None
-            elif level == "warning" and self._overflow_level is None:
+                self._overflow_full_told = False
+            elif level == "warning" and prev is None:
                 self.on_event("warn", f"Черга заповнена на {used * 100 // limit} %{where}. Можна очистити чергу "
                                       f"вузла, вивантажити її на диск або перерозподілити на інші вузли")
                 log.warning("Черга генератора заповнена на %d %%%s", used * 100 // limit, where)
-            elif level == "full":
-                self.on_event("warn", f"Черга повна ({used:,} з {limit:,} рядків){where}. Джерело пригальмовано "
+            elif level == "full" and not self._overflow_full_told:   # раз за епізод
+                self._overflow_full_told = True
+                self.on_event("warn", f"Черга повна ({_n(used)} з {_n(limit)} рядків){where}. Джерело пригальмовано "
                                       f"(backpressure). Потрібне рішення адміністратора: очистити чергу, "
-                                      f"вивантажити на диск або перерозподілити на інші вузли".replace(",", " "))
+                                      f"вивантажити на диск або перерозподілити на інші вузли")
                 log.error("Черга генератора повна: %d з %d рядків%s", used, limit, where)
             if level is not None and self._overflow_since is None:
                 self._overflow_since, self._overflow_since_iso = time.monotonic(), now_iso()
@@ -763,17 +807,16 @@ class FakeGeneratorAdapter(GeneratorControlPort):
                 key = await asyncio.to_thread(self._spill.save, node, rows)
                 self._spilled.setdefault(node, deque()).append((key, len(rows)))
                 self._spilled_rows[node] = self._spilled_rows.get(node, 0) + len(rows)
-                msg = (f"Чергу вузла {node} вивантажено на диск: {len(rows):,} рядків. Пам'ять звільнено — інші "
+                msg = (f"Чергу вузла {node} вивантажено на диск: {_n(len(rows))} рядків. Пам'ять звільнено — інші "
                        f"вузли пишуть далі; рядки допишуться з диска, коли вузол повернеться")
             else:
                 holder = await self._staging.stage(node, rows)
                 if self._s.index_search:
                     await self._cmd.index_only(rows)    # пошук знаходить їх уже зараз
                 self._staged_rows[node] = self._staged_rows.get(node, 0) + len(rows)
-                msg = (f"Чергу вузла {node} перенесено на {holder} (missions_overflow): {len(rows):,} рядків. "
+                msg = (f"Чергу вузла {node} перенесено на {holder} (missions_overflow): {_n(len(rows))} рядків. "
                        f"Пошук їх знаходить; у свій шард вони перейдуть, коли вузол повернеться")
             self._release(node, groups)
-        msg = msg.replace(",", " ")
         self.on_event("info", msg)
         log.warning("Генератор: %s", msg)
         return OverflowActionResultDTO(action=action, node=node, rows=len(rows), message=msg)
@@ -869,6 +912,8 @@ class FakeGeneratorAdapter(GeneratorControlPort):
         last_bulk = time.monotonic()
         while True:
             await asyncio.sleep(self.MOD_TICK)
+            if self._stopping:
+                continue
             s = self._s
             carry_u += s.updates_per_second * self.MOD_TICK
             carry_d += s.deletes_per_second * self.MOD_TICK

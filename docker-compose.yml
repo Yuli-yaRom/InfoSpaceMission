@@ -132,6 +132,9 @@ services:
   app:
     build: .
     restart: unless-stopped
+    # Плавна зупинка: після SIGTERM застосунок до GRACEFUL_TIMEOUT_S (20 с) дописує буфер; Docker має
+    # чекати довше (типово лише 10 с, потім SIGKILL)
+    stop_grace_period: 30s
     depends_on:
       citus-coordinator: { condition: service_healthy }
       citus-worker-1: { condition: service_healthy }
@@ -155,6 +158,7 @@ services:
       GENERATOR_RATE: "100"
       GENERATOR_BUFFER: "100000"
       SPOOL_DIR: /app/spool   # незаписаний буфер і черга доіндексації (docs/resilience.md)
+      GRACEFUL_TIMEOUT_S: "20"   # плавна зупинка: дописати буфер після SIGTERM (менше за stop_grace_period)
       # Логи: рівні — config/logging.yaml (змонтовано нижче, зміна → `docker compose restart app`);
       # LOG_LEVEL=DEBUG docker compose up -d app — DEBUG без редагування файлу
       LOG_LEVEL: ${LOG_LEVEL:-}

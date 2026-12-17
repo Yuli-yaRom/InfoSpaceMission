@@ -211,6 +211,17 @@ class OverflowActionResultDTO(BaseModel):
     message: str
 
 
+class ShutdownSummaryDTO(BaseModel):
+    """Підсумок плавної зупинки генератора."""
+    written: int                  # дописано в БД під час зупинки
+    left_in_memory: int           # не встигли — лишились у копії буфера на диску (якщо вона є)
+    journal_ok: bool              # копія буфера на диску є й пишеться
+    spilled: int = 0              # вивантажено на диск адміністратором — чекають повернення вузла
+    staged: int = 0               # у missions_overflow на воркерах
+    seconds: float = 0.0
+    timed_out: bool = False
+
+
 class GeneratorStatusDTO(BaseModel):
     settings: GeneratorSettingsDTO
     state: str                    # running | partial | paused | retrying
