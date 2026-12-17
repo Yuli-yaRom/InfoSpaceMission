@@ -67,7 +67,7 @@ class DataAdminService(DataAdminUseCase):
         self._ledger.add_deleted(n)
         if n:
             try:
-                await self._search.delete_ids([mission_id])
+                await self._search.delete_ids([mission_id], wait_visible=True)
             except Exception:  # noqa: BLE001
                 log.warning("Не вдалося видалити %s з Elasticsearch", mission_id)
                 if self._sync is not None:

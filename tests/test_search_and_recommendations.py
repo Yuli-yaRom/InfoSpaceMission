@@ -34,11 +34,24 @@ def test_search_with_filter(client):
     assert {h["mission"]["name"] for h in data["items"]} == {"Apollo 11", "Apollo 17", "Artemis III"}
 
 
-def test_created_mission_is_searchable(client):
-    client.post("/api/missions", json={"name": "Europa Clipper", "type": "PROBE", "agency_id": "NASA",
-                                       "celestial_body_id": "europa", "launch_year": 2024,
-                                       "description": "Дослідження крижаного супутника"})
-    assert client.get("/api/search", params={"q": "крижаного"}).json()["total"] == 1
+def test_created_mission_is_searchable_by_unique_marker(client):
+    marker = "zqxmarker5121"          # слова немає в жодній іншій місії — знайдено має бути рівно одну
+    created = client.post("/api/missions", json={
+        "name": "Europa Clipper", "type": "PROBE", "agency_id": "NASA", "celestial_body_id": "europa",
+        "launch_year": 2024, "description": f"Дослідження крижаного супутника {marker}"}).json()
+    data = client.get("/api/search", params={"q": marker}).json()
+    assert data["total"] == 1 and data["items"][0]["mission"]["id"] == created["id"]
+    assert "<mark>" in str(data["items"][0]["highlights"])
+
+
+def test_search_with_no_matches_is_empty_200_not_error(client):
+    r = client.get("/api/search", params={"q": "zqxnothing9417"})
+    assert r.status_code == 200
+    assert r.json()["total"] == 0 and r.json()["items"] == []
+    assert client.get("/api/search/recent").json()[0]["status"] == "Пусто"
+    # фільтр, під який нічого не підпадає, — теж порожньо, а не помилка
+    r = client.get("/api/search", params={"q": "Mars", "year_from": 2090, "year_to": 2091})
+    assert r.status_code == 200 and r.json()["total"] == 0
 
 
 def test_recommendations(client):

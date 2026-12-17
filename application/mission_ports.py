@@ -206,7 +206,9 @@ class MissionSearchPort(ABC):
     async def update_status_by_filter(self, flt: MissionFilter, status: str) -> None: ...
 
     @abstractmethod
-    async def delete_ids(self, ids: List[str]) -> None: ...
+    async def delete_ids(self, ids: List[str], wait_visible: bool = False) -> None:
+        """wait_visible — повернутись, лише коли видалення вже видно пошуку (для видалення людиною з UI/API;
+        генератору чекати не треба)."""
 
     @abstractmethod
     async def delete_by_filter(self, flt: MissionFilter) -> str:

@@ -170,7 +170,7 @@ class InMemoryMissionSearch(MissionSearchPort):
     async def update_status_by_filter(self, flt: MissionFilter, status: str) -> None:
         await self.update_status([m.id for m in self._items.values() if _match(m, flt)], status)
 
-    async def delete_ids(self, ids: List[str]) -> None:
+    async def delete_ids(self, ids: List[str], wait_visible: bool = False) -> None:
         for i in ids:
             self._items.pop(i, None)
 
