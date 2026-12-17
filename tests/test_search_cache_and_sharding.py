@@ -260,3 +260,36 @@ def test_mapreduce_terms_top20_without_stop_words(client):
 
 def test_mapreduce_unknown_job(client):
     assert client.get("/api/mapreduce/nope").status_code == 404
+
+
+def test_es_search_requires_all_words_and_new_index_is_sharded():
+    from adapters.outbound.elasticsearch_adapter import _SETTINGS
+    es = _FakeES()
+    asyncio.run(ElasticsearchMissionSearchAdapter(client=es).search("moon landing", MissionFilter()))
+    mm = es.last["query"]["bool"]["must"][0]["multi_match"]
+    assert mm["operator"] == "and" and mm["prefix_length"] == 1
+    assert _SETTINGS["number_of_shards"] == 6
+
+
+def test_clear_deletes_concrete_index_behind_alias():
+    """Після _split назва missions-v2 — псевдонім missions-v3: видаляти треба справжній індекс."""
+    calls = []
+
+    class Indices:
+        async def get_alias(self, name):
+            return {"missions-v3": {"aliases": {name: {}}}}
+
+        async def delete(self, index, ignore_unavailable):
+            calls.append(index)
+
+        async def exists(self, index):
+            return False
+
+        async def create(self, **kw):
+            calls.append(("create", kw["index"]))
+
+    class ES:
+        indices = Indices()
+
+    asyncio.run(ElasticsearchMissionSearchAdapter(client=ES()).clear())
+    assert calls[0] == "missions-v3" and calls[1][0] == "create"

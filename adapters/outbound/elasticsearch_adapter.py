@@ -30,7 +30,11 @@ _MAPPING = {
         "crew": {"properties": {"astronaut_id": {"type": "keyword"}, "role": {"type": "keyword", "index": False}}},
     }
 }
-_SETTINGS = {"analysis": {"normalizer": {"lower": {"type": "custom", "filter": ["lowercase"]}}}}
+# 6 шардів: запит до індексу виконується паралельно — по потоку на шард. З одним шардом (192 млн
+# документів, 29 ГБ) ES обробляв запит в одному потоці з 10 ядер. Наявний індекс розділено так само
+# (_split, docs/load_testing.md, «Вузькі місця»); реплік немає — вузол ES один
+_SETTINGS = {"number_of_shards": 6, "number_of_replicas": 0,
+             "analysis": {"normalizer": {"lower": {"type": "custom", "filter": ["lowercase"]}}}}
 
 _HIGHLIGHT = {
     "pre_tags": ["<mark>"],
@@ -113,8 +117,12 @@ class ElasticsearchMissionSearchAdapter(MissionSearchPort):
 
     async def search(self, text: str, flt: MissionFilter) -> SearchPageDTO:
         has_text = bool(text.strip())
+        # operator=and — у документі мають бути всі слова запиту (як у пошуковиках). Релевантніше й удвічі
+        # швидше: з «будь-яким словом» кожне слово синтетичного словника збігається з десятками мільйонів
+        # документів. prefix_length=1 — опечатку в першій літері не шукаємо: менше варіантів для fuzziness
         must = ([{"multi_match": {"query": text, "fields": ["name^3", "report", "description"],
-                                  "fuzziness": "AUTO"}}] if has_text else [{"match_all": {}}])
+                                  "operator": "and", "fuzziness": "AUTO", "prefix_length": 1}}]
+                if has_text else [{"match_all": {}}])
         kwargs: Dict[str, Any] = dict(
             index=self._index, from_=flt.offset, size=flt.limit, track_total_hits=self.TOTAL_HITS_CAP,
             query={"bool": {"must": must, "filter": self._filters(flt)}})
@@ -176,7 +184,14 @@ class ElasticsearchMissionSearchAdapter(MissionSearchPort):
 
     async def clear(self) -> None:
         self._ready = False
-        await self._es.indices.delete(index=self._index, ignore_unavailable=True)
+        # Назва може бути псевдонімом (після _split: missions-v2 -> missions-v3), а ES не видаляє індекс за
+        # псевдонімом — видаляємо справжні індекси, на які він вказує; новий створиться під тією ж назвою
+        targets = [self._index]
+        try:
+            targets = list(await self._es.indices.get_alias(name=self._index)) or targets
+        except Exception:
+            pass                                  # псевдоніма немає — назва і є індексом
+        await self._es.indices.delete(index=",".join(targets), ignore_unavailable=True)
         await self.init_index()
 
 
