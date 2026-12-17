@@ -71,6 +71,8 @@ class MissionCommandService(MissionCommandUseCase):
             return missions
         await self._repo.save_many(missions)
         self.ledger.add_inserted(len(missions))
+        log.info("Додано місій: %d (%s%s)", len(missions), ", ".join(m.name for m in missions[:3]),
+                 "…" if len(missions) > 3 else "")
         await self._index(missions)
         return missions
 
@@ -169,6 +171,8 @@ class MissionSearchService(MissionSearchUseCase):
         entry = RecentQueryDTO(query=text.strip(), filters=active_filters(flt), total=page.total,
                                status="Знайдено" if page.total else "Пусто", cache=status,
                                at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        log.info("Пошук «%s»%s → %s (%d), кеш %s, %.1f мс", entry.query,
+                 f" {entry.filters}" if entry.filters else "", entry.status, page.total, status, took_ms)
         try:
             await self._recent.push(entry, self._keep)
         except Exception:

@@ -11,6 +11,7 @@
   SPOOL_DIR      -> тека для стану, що переживає падіння застосунку: копія буфера генератора і черга
                     доіндексації (docs/resilience.md)                  інакше — лише в пам'яті
   GENERATOR_RATE, GENERATOR_BUFFER -> початкова швидкість генератора і розмір буфера (рядків)
+  LOG_CONFIG, LOG_LEVEL -> файл налаштувань логів (типово config/logging.yaml) і рівень модулів застосунку
 """
 import asyncio
 import logging
@@ -48,9 +49,7 @@ from application.search_sync import SearchSync
 from application.write_ledger import WriteLedger
 from domain.mission_dtos import GeneratorSettingsDTO
 
-logging.basicConfig(level=logging.INFO)
-# Клієнт Elasticsearch логує кожен bulk-запит — під навантаженням це тисячі рядків логу за хвилину
-logging.getLogger("elastic_transport.transport").setLevel(logging.WARNING)
+# Рівні й обробники логів задає config/logging.yaml (застосовується під час запуску, див. кінець файлу)
 log = logging.getLogger("app")
 
 SEARCH_CACHE_TTL = int(os.getenv("SEARCH_CACHE_TTL", "300"))
@@ -230,4 +229,9 @@ app = create_app()
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("app:app", host="0.0.0.0", port=8000)
+
+    from logging_setup import configure_logging
+
+    configure_logging()
+    # log_config=None: uvicorn не перезаписує наші налаштування, його логи йдуть через ті самі обробники
+    uvicorn.run("app:app", host="0.0.0.0", port=8000, log_config=None)

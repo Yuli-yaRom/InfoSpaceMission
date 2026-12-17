@@ -281,6 +281,7 @@ class FakeGeneratorAdapter(GeneratorControlPort):
                 self._journal_failed = True
                 self.on_event("warn", f"Буфер не зберігається на диск ({e}) — падіння застосунку "
                                       f"призведе до втрати незаписаних рядків")
+                log.error("Буфер генератора не зберігається на диск: %s — ризик втрати незаписаних рядків", e)
 
     def _forget(self, batch: _Batch) -> None:
         if self._journal is None or batch.key is None:
