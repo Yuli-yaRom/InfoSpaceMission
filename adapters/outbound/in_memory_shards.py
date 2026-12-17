@@ -11,7 +11,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from adapters.outbound.in_memory_mission_repository import InMemoryMissionRepository
 from adapters.outbound.sql_mission_repository import DISTRIBUTION_COLUMN
-from application.mission_ports import ClusterHealthPort, ShardingInfoPort, ShardMapPort
+from application.mission_ports import ClusterHealthPort, ShardingInfoPort, ShardMapPort, WriteRouterPort
 from domain.mission_dtos import (
     ExplainDTO, MissionDTO, NodeHealthDTO, NodeTotalDTO, ShardDistributionDTO, ShardInfoDTO,
 )
@@ -54,10 +54,13 @@ def map_terms(rows: Iterable[MissionDTO]) -> Dict[str, Dict[str, int]]:
 _MAPPERS = {"decades": map_decades, "terms": map_terms}
 
 
-class InMemoryShardCluster(ShardingInfoPort, ShardMapPort, ClusterHealthPort):
+class InMemoryShardCluster(ShardingInfoPort, ShardMapPort, ClusterHealthPort, WriteRouterPort):
     def __init__(self, repo: InMemoryMissionRepository):
         self._repo = repo
         self.down: set = set()   # для тестів: «вимкнені» вузли
+
+    async def nodes_for(self, ids: List[str]) -> List[str]:
+        return [_node_of(_shard_index(i)) for i in ids]
 
     async def health(self) -> List[NodeHealthDTO]:
         per_node = SHARD_COUNT // len(NODES)

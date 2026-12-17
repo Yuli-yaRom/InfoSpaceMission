@@ -4,16 +4,21 @@
 Як пише:
 * продюсер створює пачки (`batch_size` рядків) і кладе їх у буфер: у режимі «N док/с» — рівно
   стільки, скільки задано, у режимі «максимум» — щоб записувачі ніколи не простоювали;
-* `writers` паралельних записувачів беруть пачки з буфера й пишуть у БД через COPY;
-* якщо запис не вдався (вузол недоступний), пачка НЕ відкидається: записувач повторює її
-  (ідемпотентно, ON CONFLICT DO NOTHING) з паузою, поки БД не прийме. Тим часом буфер
-  накопичує нові пачки до `buffer_limit` рядків, далі продюсер пригальмовує (backpressure).
-  Отже згенеровано = записано + у буфері — жоден рядок не губиться;
+* `writers` паралельних записувачів беруть пачки з буфера, ділять кожну за вузлами, що зберігають
+  рядки (WriteRouterPort), і пишуть частини в БД через COPY — незалежно одна від одної;
+* якщо вузол не прийняв свою частину (недоступний), вона НЕ відкидається, а стає в чергу цього вузла.
+  Поки черга не порожня, нові рядки вузла одразу йдуть туди ж, а окремий цикл повторює запис черги
+  (ідемпотентно, ON CONFLICT DO NOTHING) з паузою, поки вузол не прийме. Решта вузлів пишуть далі
+  (стан partial). Усе, що чекає (буфер + черги вузлів), обмежене `buffer_limit` рядків, далі продюсер
+  пригальмовує (backpressure). Отже згенеровано = записано + у буфері — жоден рядок не губиться;
+* якщо не відповідає координатор (не вдається навіть визначити вузли), записувачі повторюють пачку
+  цілком, як і без поділу за вузлами (стан retrying);
 * копія буфера лежить на диску (BufferJournalPort): після падіння застосунку незаписані пачки
   читаються звідти й дописуються (теж ідемпотентно);
 * окремий цикл (бонус) виконує UPDATE / DELETE за id і масові UPDATE під час запису.
 """
 import asyncio
+import itertools
 import logging
 import random
 import time
@@ -22,11 +27,12 @@ from collections import deque
 from contextlib import asynccontextmanager
 from typing import Callable, Deque, Dict, List, Optional, Tuple
 
-from application.mission_ports import BufferJournalPort, GeneratorControlPort
+from adapters.outbound.reference_data import ASTRONAUTS
+from application.mission_ports import BufferJournalPort, GeneratorControlPort, WriteRouterPort
 from application.mission_services import MissionCommandService
 from application.write_ledger import now_iso
 from domain.mission_dtos import (
-    GeneratorSettingsDTO, GeneratorSettingsPatch, GeneratorStatusDTO, MissionDTO, MissionFilter,
+    CrewAssignmentDTO, GeneratorSettingsDTO, GeneratorSettingsPatch, GeneratorStatusDTO, MissionDTO, MissionFilter,
 )
 
 log = logging.getLogger(__name__)
@@ -62,19 +68,36 @@ _KINDS = {"ROVER": "rover", "ORBITER": "orbiter", "LANDER": "lander", "CREWED": 
 _TYPES = ["ROVER", "ORBITER", "LANDER", "CREWED", "PROBE"]
 _BODIES = ["mars", "moon", "venus"]
 _STATUSES = ["ACTIVE", "COMPLETED", "FAILED", "PLANNED"]
+# Екіпаж пілотованих місій: 1–4 астронавти з довідника; перший — командир
+_ASTRONAUT_IDS = [a.id for a in ASTRONAUTS]
+_CREW_ROLES = ["пілот", "бортінженер", "фахівець місії"]
 _AGENCIES = ["NASA", "ESA", "ISRO"]
 
 EventSink = Callable[[str, str], None]  # (level, message)
 
 
 class _Batch:
-    __slots__ = ("rows", "attempts", "key", "restored")
+    __slots__ = ("rows", "attempts", "key", "restored", "outstanding", "unresolved")
 
     def __init__(self, rows: List[MissionDTO], key: Optional[str] = None, restored: bool = False):
         self.rows = rows
-        self.attempts = 0
+        self.attempts = 0           # невдалі спроби визначити вузли (координатор недоступний)
         self.key = key              # ім'я копії на диску (None — журнал вимкнено)
         self.restored = restored    # пачка з попереднього запуску: могла встигнути записатися
+        self.outstanding = 0        # частин (за вузлами), ще не записаних: 0 — копію на диску видаляємо
+        self.unresolved = 0         # рядків, ще не записаних і не переданих у чергу вузла
+
+
+class _Group:
+    """Частина пачки, що належить одному вузлу."""
+    __slots__ = ("rows", "batch")
+
+    def __init__(self, rows: List[MissionDTO], batch: _Batch):
+        self.rows = rows
+        self.batch = batch
+
+
+ALL_NODES = "БД"   # вузол «уся БД»: без WriteRouterPort пачка пишеться цілком
 
 
 class _IdPool:
@@ -118,8 +141,9 @@ class FakeGeneratorAdapter(GeneratorControlPort):
 
     def __init__(self, commands: MissionCommandService, settings: Optional[GeneratorSettingsDTO] = None,
                  buffer_limit: int = 100_000, retry_max_s: float = 5.0,
-                 journal: Optional[BufferJournalPort] = None):
+                 journal: Optional[BufferJournalPort] = None, router: Optional[WriteRouterPort] = None):
         self._cmd = commands
+        self._router = router
         self._s = settings or GeneratorSettingsDTO()
         self.buffer_limit = buffer_limit
         self._retry_max_s = retry_max_s
@@ -149,7 +173,13 @@ class FakeGeneratorAdapter(GeneratorControlPort):
         self._last_error_at: Optional[str] = None
         self._retrying_since: Optional[float] = None
         self._retrying_since_iso: Optional[str] = None
-        self._failing: set = set()   # записувачі, що зараз повторюють пачку
+        self._failing: set = set()   # записувачі, які не можуть визначити вузли (координатор недоступний)
+        # Черги вузлів, що не прийняли запис: вузол -> частини пачок; поки черга є — вузол «припарковано»
+        self._parked: Dict[str, Deque[_Group]] = {}
+        self._parked_rows: Dict[str, int] = {}
+        self._parked_since: Dict[str, float] = {}
+        self._drainers: Dict[str, asyncio.Task] = {}
+        self._nodes_seen: set = set()
 
         self._gate: Optional[asyncio.Event] = None      # закрито — нові операції з БД чекають
         self._work: Optional[asyncio.Event] = None      # у буфері з'явилась пачка
@@ -170,12 +200,15 @@ class FakeGeneratorAdapter(GeneratorControlPort):
 
     @property
     def pending(self) -> int:
-        return self._queued_rows + self._in_flight_rows
+        return self._queued_rows + self._in_flight_rows + sum(self._parked_rows.values())
 
     @property
     def state(self) -> str:
-        if self._failing:
+        if self._failing or ALL_NODES in self._parked:
             return "retrying"
+        if self._parked:
+            # Частина вузлів не приймає запис, решта пише; якщо не приймає жоден — це вже retrying
+            return "retrying" if len(self._parked) >= len(self._nodes_seen) else "partial"
         s = self._s
         if not s.max_speed and s.docs_per_second == 0 and self.pending == 0:
             return "paused"
@@ -187,7 +220,8 @@ class FakeGeneratorAdapter(GeneratorControlPort):
             pending=self.pending, buffer_limit=self.buffer_limit, failed_attempts=self.failed_attempts,
             updated=self.updated, deleted=self.deleted, bulk_updates=self.bulk_updates,
             es_failures=self._cmd.es_failures, last_error=self._last_error,
-            last_error_at=self._last_error_at, retrying_since=self._retrying_since_iso)
+            last_error_at=self._last_error_at, retrying_since=self._retrying_since_iso,
+            parked=dict(self._parked_rows))
 
     def forget_ids(self) -> None:
         self._ids.clear()
@@ -244,7 +278,7 @@ class FakeGeneratorAdapter(GeneratorControlPort):
             await self._producer_loop()
         finally:
             mod_task.cancel()
-            for t in self._writers.values():
+            for t in [*self._writers.values(), *self._drainers.values()]:
                 t.cancel()
 
     # ---------- Копія буфера на диску ----------
@@ -281,6 +315,7 @@ class FakeGeneratorAdapter(GeneratorControlPort):
                 self._journal_failed = True
                 self.on_event("warn", f"Буфер не зберігається на диск ({e}) — падіння застосунку "
                                       f"призведе до втрати незаписаних рядків")
+                log.error("Буфер генератора не зберігається на диск: %s — ризик втрати незаписаних рядків", e)
 
     def _forget(self, batch: _Batch) -> None:
         if self._journal is None or batch.key is None:
@@ -376,63 +411,167 @@ class FakeGeneratorAdapter(GeneratorControlPort):
             batch = await self._next_batch(idx)
             if batch is None:
                 return
+            batch.unresolved = len(batch.rows)
             try:
-                await self._write_until_success(idx, batch)
+                await self._write_batch(idx, batch)
             finally:
-                self._in_flight_rows -= len(batch.rows)
+                self._in_flight_rows -= batch.unresolved
+                batch.unresolved = 0
 
-    async def _write_until_success(self, idx: int, batch: _Batch) -> None:
+    def _backoff(self, attempts: int) -> float:
+        return min(self._retry_max_s, 0.5 * 2 ** min(attempts - 1, 4))
+
+    async def _write_batch(self, idx: int, batch: _Batch) -> None:
+        groups = await self._split_by_node(idx, batch)
+        batch.outstanding = len(groups)
+        # Частини пишуться паралельно: повільний чи недоступний вузол не затримує інші
+        await asyncio.gather(*(self._write_group(node, _Group(rows, batch)) for node, rows in groups.items()))
+
+    async def _split_by_node(self, idx: int, batch: _Batch) -> Dict[str, List[MissionDTO]]:
+        if self._router is None:
+            return {ALL_NODES: batch.rows}
         while True:
-            await self._gate.wait()
-            self._active += 1
             try:
-                timing = await self._cmd.ingest(batch.rows,
-                                                idempotent=batch.attempts > 0 or batch.restored,
-                                                index=self._s.index_search, restored=batch.restored)
-            except Exception as e:  # noqa: BLE001 — будь-яка помилка БД: повторюємо ту саму пачку
-                error: Optional[Exception] = e
-            else:
-                error = None
-            finally:
-                self._active -= 1
-            if error is None:
-                self._on_success(idx, batch, timing)
-                return
-            self._on_failure(idx, batch, error)
-            await asyncio.sleep(min(self._retry_max_s, 0.5 * 2 ** min(batch.attempts - 1, 4)))
+                nodes = await self._router.nodes_for([m.id for m in batch.rows])
+            except Exception as e:  # noqa: BLE001 — координатор недоступний: повторюємо пачку цілком
+                batch.attempts += 1
+                self._record_error(e)
+                if idx not in self._failing and not self._failing:
+                    self._retrying_since = time.monotonic()
+                    self._retrying_since_iso = self._last_error_at
+                    self.on_event("warn", f"Не вдається визначити вузли для запису (координатор недоступний?) — "
+                                          f"пачки тримаються в буфері й повторюються. Помилка: {self._last_error}")
+                    log.warning("Генератор: координатор не відповідає, запис призупинено: %s", self._last_error)
+                self._failing.add(idx)
+                await asyncio.sleep(self._backoff(batch.attempts))
+                continue
+            if idx in self._failing:
+                self._failing.discard(idx)
+                if not self._failing:
+                    down = time.monotonic() - (self._retrying_since or time.monotonic())
+                    if not self._parked:
+                        self._retrying_since = self._retrying_since_iso = None
+                    self.on_event("ok", f"Координатор знову відповідає: запис відновлено через {down:.0f} с")
+            groups: Dict[str, List[MissionDTO]] = {}
+            for m, node in zip(batch.rows, nodes):
+                groups.setdefault(node, []).append(m)
+            self._nodes_seen.update(groups)
+            return groups
 
-    def _on_failure(self, idx: int, batch: _Batch, e: Exception) -> None:
-        batch.attempts += 1
+    async def _write_group(self, node: str, group: _Group) -> None:
+        if node in self._parked:   # вузол уже не приймав запис — не чекаємо на ньому, у чергу
+            self._park(node, group, None)
+            return
+        await self._gate.wait()
+        self._active += 1
+        try:
+            timing = await self._cmd.ingest(group.rows, idempotent=group.batch.restored,
+                                            index=self._s.index_search, restored=group.batch.restored)
+        except Exception as e:  # noqa: BLE001 — будь-яка помилка запису: частина йде в чергу вузла
+            error: Optional[Exception] = e
+        else:
+            error = None
+        finally:
+            self._active -= 1
+        if error is None:
+            self._resolve(group)
+            self._written([group], timing)
+            if log.isEnabledFor(logging.DEBUG):
+                log.debug("Пачка → %s: %d рядків за %.0f мс", node, len(group.rows), timing.sql_ms)
+        else:
+            self._record_error(error)
+            self._park(node, group, error)
+
+    def _resolve(self, group: _Group) -> None:
+        """Рядки частини вже не «в обробці»: записані або передані в чергу вузла."""
+        n = len(group.rows)
+        self._in_flight_rows -= n
+        group.batch.unresolved -= n
+
+    def _record_error(self, e: Exception) -> None:
         self.failed_attempts += 1
         self._last_error = f"{type(e).__name__}: {str(e)[:300]}"
         self._last_error_at = now_iso()
-        self._failing.add(idx)
+
+    def _park(self, node: str, group: _Group, error: Optional[Exception]) -> None:
+        self._resolve(group)
+        first = node not in self._parked
+        self._parked.setdefault(node, deque()).append(group)
+        self._parked_rows[node] = self._parked_rows.get(node, 0) + len(group.rows)
+        if not first:
+            return
+        self._parked_since[node] = time.monotonic()
+        if node == ALL_NODES:
+            self.on_event("warn", f"Запис у БД не вдається — пачки тримаються в буфері й повторюються. "
+                                  f"Помилка: {self._last_error}")
+        else:
+            self.on_event("warn", f"Вузол {node} не приймає запис — його рядки чекають у черзі й "
+                                  f"повторюються, інші вузли пишуть далі. Помилка: {self._last_error}")
+        log.warning("Генератор: %s не приймає запис, %d рядків у черзі: %s", node, len(group.rows), self._last_error)
         if self._retrying_since is None:
             self._retrying_since = time.monotonic()
             self._retrying_since_iso = self._last_error_at
-            self.on_event("warn", f"Запис у БД не вдається — пачки тримаються в буфері й повторюються. "
-                                  f"Помилка: {self._last_error}")
-            log.warning("Генератор: запис не вдався, пачка %d рядків буде повторена: %s",
-                        len(batch.rows), self._last_error)
+        self._drainers[node] = asyncio.create_task(self._drain(node))
 
-    def _on_success(self, idx: int, batch: _Batch, timing) -> None:
-        n = len(batch.rows)
-        self._forget(batch)
-        self.inserted += n
-        self._ids.add([m.id for m in batch.rows])
+    async def _drain(self, node: str) -> None:
+        """Повторює запис черги вузла, поки він не прийме; потім дописує решту черги (ідемпотентно).
+        Сусідні частини об'єднуються до batch_size рядків — менше запитів після довгої відмови."""
+        queue = self._parked[node]
+        attempts, written = 1, 0
+        while queue:
+            await asyncio.sleep(self._backoff(attempts) if attempts else 0)
+            take = [queue[0]]
+            n = len(queue[0].rows)
+            for g in itertools.islice(queue, 1, None):
+                if g.batch.restored != take[0].batch.restored or n + len(g.rows) > self._s.batch_size:
+                    break
+                take.append(g)
+                n += len(g.rows)
+            rows = [m for g in take for m in g.rows]
+            await self._gate.wait()
+            self._active += 1
+            try:
+                timing = await self._cmd.ingest(rows, idempotent=True, index=self._s.index_search,
+                                                restored=take[0].batch.restored)
+            except Exception as e:  # noqa: BLE001
+                attempts += 1
+                self._record_error(e)
+                continue
+            finally:
+                self._active -= 1
+            attempts = 0
+            for _ in take:
+                queue.popleft()
+            self._parked_rows[node] -= n
+            written += n
+            self._written(take, timing)
+        # Черга порожня (між перевіркою й видаленням немає await — нові частини сюди вже не потраплять)
+        del self._parked[node], self._parked_rows[node], self._drainers[node]
+        down = time.monotonic() - self._parked_since.pop(node)
+        if node == ALL_NODES:
+            self.on_event("ok", f"Запис відновлено через {down:.0f} с; у буфері лишилось "
+                                f"{self.pending:,} рядків — дописуються".replace(",", " "))
+        else:
+            rows = f"{written:,}".replace(",", " ")
+            self.on_event("ok", f"Вузол {node} знову приймає запис: {rows} рядків із черги дописано, "
+                                f"відмова тривала {down:.0f} с")
+        log.info("Генератор: черга %s дописана (%d рядків за %.0f с)", node, written, down)
+        if not self._parked and not self._failing:
+            self._retrying_since = self._retrying_since_iso = None
+
+    def _written(self, groups: List[_Group], timing) -> None:
+        for g in groups:
+            self.inserted += len(g.rows)
+            self._ids.add([m.id for m in g.rows])
+            g.batch.outstanding -= 1
+            if g.batch.outstanding == 0:   # усі частини пачки записані — копія на диску більше не потрібна
+                self._forget(g.batch)
         self.sql_ms_sum += timing.sql_ms
         self.sql_batches += 1
         self.batch_latencies.append((time.monotonic(), timing.sql_ms))
         if timing.es_ms is not None:
             self.es_ms_sum += timing.es_ms
             self.es_batches += 1
-        self._failing.discard(idx)
-        if self._retrying_since is not None and not self._failing:
-            down = time.monotonic() - self._retrying_since
-            self._retrying_since = None
-            self._retrying_since_iso = None
-            self.on_event("ok", f"Запис відновлено через {down:.0f} с; у буфері лишилось "
-                                f"{self.pending:,} рядків — дописуються".replace(",", " "))
 
     async def _modifier_loop(self) -> None:
         """Бонус: запити на модифікацію під навантаженням."""
@@ -483,6 +622,12 @@ class FakeGeneratorAdapter(GeneratorControlPort):
         return text.format(kind=_KINDS.get(kind, "spacecraft"), body=body.capitalize(),
                            thing=random.choice(_THINGS))
 
+    @staticmethod
+    def _random_crew() -> List[CrewAssignmentDTO]:
+        ids = random.sample(_ASTRONAUT_IDS, random.randint(1, 4))
+        return [CrewAssignmentDTO.model_construct(astronaut_id=a, role="командир" if i == 0 else random.choice(_CREW_ROLES))
+                for i, a in enumerate(ids)]
+
     @classmethod
     def _random_rows(cls, n: int) -> List[MissionDTO]:
         out = []
@@ -495,5 +640,5 @@ class FakeGeneratorAdapter(GeneratorControlPort):
                 id=str(uuid.uuid4()), name=f"Gen-{random.randint(1, 10**6)}", type=typ,
                 status=random.choice(_STATUSES), agency_id=random.choice(_AGENCIES),
                 celestial_body_id=body, launch_year=random.randint(1960, 2030), description="",
-                report=cls._random_report(typ, body)))
+                report=cls._random_report(typ, body), crew=cls._random_crew() if typ == "CREWED" else []))
         return out

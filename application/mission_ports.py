@@ -3,11 +3,12 @@ from typing import Any, AsyncContextManager, AsyncIterator, Dict, List, Optional
 
 from domain.dtos import RecommendationDTO
 from domain.mission_dtos import (
-    BenchmarkRunDTO, BenchmarkStartRequest, ClusterEventDTO, DeleteResultDTO, ExplainDTO,
+    AstronautDTO, AstronautMissionsPageDTO, AstronautProfileDTO, AstronautSearchResultDTO, BenchmarkRunDTO, BenchmarkStartRequest, ClusterEventDTO, DeleteResultDTO, ExplainDTO,
     GeneratorSettingsDTO, GeneratorSettingsPatch, GeneratorStatusDTO, MapReduceResultDTO, MissionDetailsDTO,
     MetricSampleDTO, MissionCreateRequest, MissionDTO, MissionFilter, MissionPageDTO,
     NodeHealthDTO, RecentQueryDTO, ResilienceCheckDTO, ResilienceSnapshotDTO, SearchPageDTO,
-    SearchResultDTO, ShardDistributionDTO, StatsDTO, VacuumResultDTO,
+    SearchResultDTO, ShadowReadSettingsDTO, ShadowReadSettingsPatch, ShadowReadStatusDTO, ShardDistributionDTO,
+    StatsDTO, VacuumResultDTO,
 )
 
 
@@ -143,6 +144,44 @@ class MissionRepositoryPort(ABC):
     @abstractmethod
     async def count_created_before(self, moment: Any) -> int:
         """Кількість рядків, вставлених не пізніше моменту `moment` (див. db_now)."""
+
+    @abstractmethod
+    async def sample_ids(self, n: int) -> List[str]:
+        """До n випадкових id наявних місій (для фонового читання); дешево навіть на сотнях мільйонів рядків."""
+
+
+class AstronautUseCase(ABC):
+    """Астронавти: пошук по біографіях і профіль із місіями (перехід від місії до екіпажу)."""
+
+    @abstractmethod
+    async def search(self, text: str, limit: int = 50) -> AstronautSearchResultDTO: ...
+
+    @abstractmethod
+    async def profile(self, astronaut_id: str, limit: int = 10, offset: int = 0) -> Optional[AstronautProfileDTO]: ...
+
+
+class AstronautRepositoryPort(ABC):
+    """Довідник астронавтів і зв'язок mission_crew в основному сховищі."""
+
+    @abstractmethod
+    async def list_all(self) -> List[AstronautDTO]: ...
+
+    @abstractmethod
+    async def get(self, astronaut_id: str) -> Optional[AstronautDTO]: ...
+
+    @abstractmethod
+    async def missions_of(self, astronaut_id: str, limit: int, offset: int) -> AstronautMissionsPageDTO:
+        """Місії астронавта від найранішої, сторінкою; total — усього місій."""
+
+
+class AstronautSearchPort(ABC):
+    """Повнотекстовий пошук по біографіях астронавтів — Elasticsearch."""
+
+    @abstractmethod
+    async def index_many(self, astronauts: List[AstronautDTO]) -> None: ...
+
+    @abstractmethod
+    async def search(self, text: str, limit: int) -> AstronautSearchResultDTO: ...
 
 
 class MissionSearchPort(ABC):
@@ -291,6 +330,28 @@ class GeneratorControlPort(ABC):
     @abstractmethod
     def deletes_held(self) -> AsyncContextManager[None]:
         """Не виконувати DELETE генератора, поки рахується таблиця (вставки тривають)."""
+
+
+class ShadowReadUseCase(ABC):
+    """Фонове читання з БД із регульованою швидкістю (повзунок) і лічильником поточних читань."""
+
+    @abstractmethod
+    def settings(self) -> ShadowReadSettingsDTO: ...
+
+    @abstractmethod
+    def update(self, patch: ShadowReadSettingsPatch) -> ShadowReadStatusDTO: ...
+
+    @abstractmethod
+    def status(self) -> ShadowReadStatusDTO: ...
+
+
+class WriteRouterPort(ABC):
+    """Який вузол зберігає рядок: генератор ділить пачку за вузлами й пише їх незалежно, тож відмова
+    одного вузла не зупиняє запис на інші."""
+
+    @abstractmethod
+    async def nodes_for(self, ids: List[str]) -> List[str]:
+        """Вузол (host:port) для кожного id, у тому самому порядку."""
 
 
 class ClusterHealthPort(ABC):

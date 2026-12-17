@@ -12,7 +12,7 @@ def client():
 
 def test_list_all_has_total_and_items(client):
     data = client.get("/api/missions").json()
-    assert data["total"] == 11
+    assert data["total"] == 17   # реальні місії з seed_data
     assert len(data["items"]) == 10  # limit за замовчуванням
 
 
@@ -24,7 +24,7 @@ def test_filter_body_and_type(client):
 
 def test_year_range_and_pagination(client):
     data = client.get("/api/missions", params={"year_from": 2000, "limit": 2, "offset": 2}).json()
-    assert data["total"] == 7 and len(data["items"]) == 2
+    assert data["total"] == 8 and len(data["items"]) == 2
 
 
 def test_create_then_read(client):
@@ -35,7 +35,7 @@ def test_create_then_read(client):
     created = res.json()
     assert created["status"] == "PLANNED" and created["id"]
     assert client.get(f"/api/missions/{created['id']}").json()["name"] == "Test-1"
-    assert client.get("/api/stats").json()["total_documents"] == 12
+    assert client.get("/api/stats").json()["total_documents"] == 18
 
 
 def test_create_validation_error(client):

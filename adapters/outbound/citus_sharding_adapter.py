@@ -14,7 +14,7 @@ import asyncpg
 
 from adapters.outbound.citus_cluster import PgConn
 from adapters.outbound.sql_mission_repository import DISTRIBUTION_COLUMN
-from application.mission_ports import ClusterHealthPort, ShardingInfoPort, ShardMapPort
+from application.mission_ports import ClusterHealthPort, ShardingInfoPort, ShardMapPort, WriteRouterPort
 from domain.mission_dtos import (
     ExplainDTO, NodeHealthDTO, NodeTotalDTO, ShardDistributionDTO, ShardInfoDTO,
 )
@@ -64,21 +64,46 @@ _NODES_SQL = """
     ORDER BY n.groupid"""
 
 
-class CitusShardAdapter(ShardingInfoPort, ShardMapPort, ClusterHealthPort):
+class CitusShardAdapter(ShardingInfoPort, ShardMapPort, ClusterHealthPort, WriteRouterPort):
     HEALTH_TIMEOUT = 2.0
+    PLACEMENTS_TTL = 10.0   # після перенесення шарду (ребалансування) карта оновиться за ≤ 10 с
 
     def __init__(self, coordinator: PgConn):
         self._coord = coordinator
         self._pool: Optional[asyncpg.Pool] = None
         self._nodes: Dict[str, Tuple[str, int]] = {}
         self._known: List[asyncpg.Record] = []   # останній відомий склад кластера
+        self._shard_node: Dict[int, str] = {}
+        self._shard_node_at = 0.0
 
     async def _get_pool(self) -> asyncpg.Pool:
         if self._pool is None:
             c = self._coord
+            # Записувачі генератора визначають вузли кожної пачки — до 32 одночасних коротких запитів
             self._pool = await asyncpg.create_pool(host=c.host, port=c.port, user=c.user, password=c.password,
-                                                   database=c.database, min_size=1, max_size=4)
+                                                   database=c.database, min_size=1, max_size=12)
         return self._pool
+
+    # ---------- WriteRouterPort ----------
+    async def nodes_for(self, ids: List[str]) -> List[str]:
+        """Шард кожного id рахує координатор тією самою функцією, якою розкладає рядки під час запису
+        (~2 мс на 1000 id); шард → вузол — з метаданих, кешованих на PLACEMENTS_TTL."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            shards = [r[0] for r in await conn.fetch(
+                "SELECT get_shard_id_for_distribution_column('missions', x.id) "
+                "FROM unnest($1::text[]) WITH ORDINALITY AS x(id, i) ORDER BY x.i", ids, timeout=10)]
+            stale = time.monotonic() - self._shard_node_at > self.PLACEMENTS_TTL
+            if stale or any(s not in self._shard_node for s in shards):
+                rows = await conn.fetch(
+                    "SELECT p.shardid, n.nodename, n.nodeport FROM pg_dist_placement p "
+                    "JOIN pg_dist_node n USING (groupid) JOIN pg_dist_shard s USING (shardid) "
+                    "WHERE s.logicalrelid = 'missions'::regclass ORDER BY n.nodeid", timeout=10)
+                mapping: Dict[int, str] = {}
+                for r in rows:   # за кількох копій шарду — перша за nodeid
+                    mapping.setdefault(r["shardid"], f"{r['nodename']}:{r['nodeport']}")
+                self._shard_node, self._shard_node_at = mapping, time.monotonic()
+        return [self._shard_node.get(s, "?") for s in shards]
 
     async def close(self) -> None:
         if self._pool is not None:

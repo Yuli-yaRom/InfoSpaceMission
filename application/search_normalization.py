@@ -1,19 +1,27 @@
 """Нормалізація пошукового запиту для ключа кешу Redis (п. 15).
 
-"Mars, ROVER landing!" і "landing rover mars" -> однаковий ключ:
-нижній регістр, без пунктуації, слова відсортовані, плюс відсортовані фільтри й пагінація.
+Ключ будується з тих самих термів, за якими шукає Elasticsearch (application/english_analyzer.py):
+регістр, пунктуація, порядок слів, словоформи (landing / landed / lands → land), присвійне 's
+і стоп-слова (the, on, of…) на ключ не впливають. Тож «Landing rovers on Mars!» і «mars rover landed»
+мають один ключ, а запити, які ES виконує по-різному, — різні ключі.
+До термів додаються відсортовані фільтри й пагінація.
 """
 import hashlib
-import re
 from typing import Any, Dict
 
+from application.english_analyzer import analyze
 from domain.mission_dtos import MissionFilter
 
-_WORD = re.compile(r"\w+", re.UNICODE)
+# Текст є, але термів після аналізу немає («the», «!!!»): ES шукає і нічого не знаходить,
+# тоді як порожній запит повертає всі місії. Ключі мусять відрізнятися.
+NO_TERMS = "<без термів>"
 
 
 def normalize_text(text: str) -> str:
-    return " ".join(sorted(_WORD.findall(text.lower())))
+    terms = analyze(text)
+    if not terms and text.strip():
+        return NO_TERMS
+    return " ".join(sorted(terms))
 
 
 def active_filters(flt: MissionFilter) -> Dict[str, Any]:

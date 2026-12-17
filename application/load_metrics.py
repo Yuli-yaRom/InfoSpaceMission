@@ -24,6 +24,7 @@ log = logging.getLogger(__name__)
 class MetricsRecorder(MetricsUseCase):
     INTERVAL = 2.0
     SIZE_EVERY = 15.0
+    LOG_EVERY = 10.0       # рядок INFO зі статистикою запису (config/logging.yaml)
     MAX_SAMPLES = 30_000   # ~16 год при інтервалі 2 с
 
     def __init__(self, repo: MissionRepositoryPort, generator: GeneratorControlPort, ledger: WriteLedger,
@@ -40,6 +41,8 @@ class MetricsRecorder(MetricsUseCase):
         self._size_at = 0.0
         self._recount_lock = asyncio.Lock()
         self.counting = False
+        self._log_prev: Optional[Dict[str, float]] = None
+        self._log_t = 0.0
 
     def now_t(self) -> float:
         return round(time.monotonic() - self._t0, 3)
@@ -91,7 +94,24 @@ class MetricsRecorder(MetricsUseCase):
         self._prev, self._prev_t = cur, now
         if dt is not None:   # перша точка — лише база для різниць
             self._samples.append(sample)
+        self._log_stats(cur, now, sample)
         return sample
+
+    def _log_stats(self, cur: Dict[str, float], now: float, sample: MetricSampleDTO) -> None:
+        """Раз на LOG_EVERY с: скільки рядків записано, оновлено, видалено і скільки чекає в буфері."""
+        if self._log_prev is None:
+            self._log_prev, self._log_t = cur, now
+            return
+        dt = now - self._log_t
+        if dt < self.LOG_EVERY:
+            return
+        d = {k: int(cur[k] - self._log_prev[k]) for k in ("inserted", "updated", "deleted", "failed_attempts")}
+        self._log_prev, self._log_t = cur, now
+        if not any(d.values()) and not sample.pending:
+            return   # генератор стоїть — не засмічуємо лог однаковими рядками
+        log.info("Записано %d рядків за %.0f с (%.0f рядків/с), оновлено %d, видалено %d, невдалих спроб %d; "
+                 "у буфері %d; стан %s; усього в БД %d", d["inserted"], dt, d["inserted"] / dt, d["updated"],
+                 d["deleted"], d["failed_attempts"], sample.pending, sample.state, sample.total_rows)
 
     # ---------- MetricsUseCase ----------
     async def stats(self) -> StatsDTO:

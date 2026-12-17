@@ -125,8 +125,41 @@ async def setup_citus(coordinator: PgConn, coordinator_host: str, workers: List[
             if actual != SHARD_COUNT:
                 log.warning("Citus: таблиця missions має %d шардів, а SHARD_COUNT = %d. Перерозподілити "
                             "(переписує таблицю, блокує запис; див. docs/db_topology.md): "
-                            "SELECT alter_distributed_table('missions', shard_count := %d);",
+                            "SELECT alter_distributed_table('missions', shard_count := %d, "
+                            "cascade_to_colocated := true);",
                             actual, SHARD_COUNT, SHARD_COUNT)
+        await _setup_crew_tables(conn)
         return True
     finally:
         await conn.close()
+
+
+# Зовнішні ключі екіпажу: (ім'я, визначення). Додаються після розподілу таблиць — Citus не дозволяє
+# ключ зі звичайної таблиці на розподілену, а create_all створює mission_crew звичайною
+CREW_FOREIGN_KEYS = (
+    ("mission_crew_mission_fk", "FOREIGN KEY (mission_id) REFERENCES missions (id) ON DELETE CASCADE"),
+    ("mission_crew_astronaut_fk", "FOREIGN KEY (astronaut_id) REFERENCES astronauts (id)"),
+)
+
+
+async def _setup_crew_tables(conn) -> None:
+    """astronauts — reference table: маленький довідник, повна копія на кожному вузлі. Тому JOIN екіпажу
+    з астронавтами й перевірка зовнішнього ключа виконуються на воркері локально.
+    mission_crew — розподілена за mission_id і колокована з missions: екіпаж місії лежить у тому самому
+    шарді, що й місія. Запис місії з екіпажем іде в один шард, JOIN за mission_id = id — без обміну між вузлами,
+    а ON DELETE CASCADE видаляє екіпаж разом із місією в тому самому шарді."""
+    async def distributed(table: str) -> bool:
+        return bool(await conn.fetchval(
+            "SELECT count(*) FROM pg_dist_partition WHERE logicalrelid = $1::regclass", table))
+
+    if not await distributed("astronauts"):
+        await conn.execute("SELECT create_reference_table('astronauts')")
+        log.info("Citus: astronauts — reference table (копія на кожному вузлі)")
+    if not await distributed("mission_crew"):
+        await conn.execute("SELECT create_distributed_table('mission_crew', 'mission_id', colocate_with => 'missions')")
+        log.info("Citus: mission_crew розподілено за mission_id, колоковано з missions")
+    for name, definition in CREW_FOREIGN_KEYS:
+        # Перевіряємо заздалегідь: ALTER поширюється на всі шарди і без одного воркера не виконався б
+        if not await conn.fetchval("SELECT count(*) FROM pg_constraint WHERE conname = $1", name):
+            await conn.execute(f"ALTER TABLE mission_crew ADD CONSTRAINT {name} {definition}")
+            log.info("Citus: додано зовнішній ключ %s", name)

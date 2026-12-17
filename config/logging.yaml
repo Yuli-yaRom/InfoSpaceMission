@@ -1,0 +1,63 @@
+# Налаштування логів (формат logging.config.dictConfig). Застосунок читає цей файл під час старту.
+# У Docker тека config/ змонтована в контейнер: змінили рівень → `docker compose restart app`.
+#
+#   LOG_CONFIG=config/інший.yaml  — узяти інший файл
+#   LOG_LEVEL=DEBUG               — перевизначити рівень модулів застосунку (app, application, adapters)
+#                                   без редагування файлу: `LOG_LEVEL=DEBUG docker compose up -d app`
+#
+# Що пишеться на кожному рівні:
+#   ERROR   — лише критичні збої: координатор БД недоступний (недоступна вся основна БД), необроблена
+#             помилка запиту (HTTP 500), буфер генератора не зберігається на диск (ризик втрати даних)
+#   WARNING — те, що має насторожити: вузол недоступний і його рядки чекають у черзі, повтор запису,
+#             Redis чи Elasticsearch не відповідають, пошук працює без кешу
+#   INFO    — корисна статистика: скільки рядків записано за 10 с і з якою швидкістю, який пошуковий
+#             запит виконано, його статус («Знайдено» / «Пусто»), кеш HIT/MISS і час відповіді
+#   DEBUG   — деталі для розробника: кожна пачка по вузлах із часом запису, час відповіді кожного
+#             вузла кластера, нормалізований ключ кешу пошуку; текст SQL-запитів — див. sqlalchemy.engine
+version: 1
+disable_existing_loggers: false
+
+formatters:
+  default:
+    format: "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
+
+handlers:
+  console:
+    class: logging.StreamHandler
+    stream: ext://sys.stdout
+    formatter: default
+  # Усі повідомлення застосунку; 5 файлів по 10 МБ, далі найстаріші видаляються
+  file:
+    class: logging.handlers.RotatingFileHandler
+    filename: logs/app.log
+    maxBytes: 10485760
+    backupCount: 5
+    encoding: utf-8
+    formatter: default
+  # Лише WARNING і ERROR — щоб проблеми не губилися серед статистики
+  problems:
+    class: logging.handlers.RotatingFileHandler
+    level: WARNING
+    filename: logs/errors.log
+    maxBytes: 10485760
+    backupCount: 5
+    encoding: utf-8
+    formatter: default
+
+loggers:
+  # Модулі застосунку
+  app: {level: INFO}
+  application: {level: INFO}
+  adapters: {level: INFO}
+  # Вебсервер. uvicorn.access: INFO — рядок на кожен HTTP-запит (UI опитує API щосекунди, тож шумно)
+  uvicorn: {level: INFO}
+  uvicorn.access: {level: WARNING}
+  # Трасування запитів до БД: INFO — текст кожного SQL-запиту з параметрами, DEBUG — ще й рядки результату.
+  # Масовий запис іде через asyncpg (COPY) — його видно в DEBUG логера adapters (пачка по вузлах з часом)
+  sqlalchemy.engine: {level: WARNING}
+  # Клієнт Elasticsearch логує кожен bulk-запит: під навантаженням — тисячі рядків за хвилину
+  elastic_transport.transport: {level: WARNING}
+
+root:
+  level: WARNING
+  handlers: [console, file, problems]

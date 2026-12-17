@@ -4,17 +4,18 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import PlainTextResponse
 
 from application.mission_ports import (
-    BenchmarkUseCase, DataAdminUseCase, GeneratorControlPort, GetRecommendationsUseCase,
+    AstronautUseCase, BenchmarkUseCase, DataAdminUseCase, GeneratorControlPort, GetRecommendationsUseCase,
     MapReduceUseCase, MetricsUseCase, MissionCommandUseCase, MissionQueryUseCase,
-    MissionSearchUseCase, ResilienceUseCase, ShardingUseCase,
+    MissionSearchUseCase, ResilienceUseCase, ShadowReadUseCase, ShardingUseCase,
 )
 from application.search_sync import SearchSync
 from domain.dtos import RecommendationDTO
 from domain.mission_dtos import (
-    BenchmarkRunDTO, BenchmarkStartRequest, ClusterEventDTO, DeleteResultDTO, ExplainDTO,
+    AstronautProfileDTO, AstronautSearchResultDTO, BenchmarkRunDTO, BenchmarkStartRequest, ClusterEventDTO, DeleteResultDTO, ExplainDTO,
     GeneratorSettingsPatch, GeneratorStatusDTO, MapReduceResultDTO, MetricSampleDTO,
     MissionCreateRequest, MissionDetailsDTO, MissionDTO, MissionFilter, MissionPageDTO, NodeHealthDTO,
-    RecentQueryDTO, ResilienceCheckDTO, ResilienceSnapshotDTO, SearchResultDTO,
+    RecentQueryDTO, ResilienceCheckDTO, ResilienceSnapshotDTO, SearchResultDTO, ShadowReadSettingsPatch,
+    ShadowReadStatusDTO,
     ShardDistributionDTO, StatsDTO, VacuumResultDTO, SearchSyncStatusDTO,
 )
 
@@ -73,6 +74,34 @@ class MissionQueryRestController:
         if details is None:
             raise HTTPException(status_code=404, detail="Місію не знайдено")
         return details
+
+
+class AstronautRestController:
+    """Астронавти (п. 16 варіанту): GET /api/astronauts?q=moon walk — пошук по біографіях (Elasticsearch),
+    без q — увесь довідник; GET /api/astronauts/{id} — профіль і місії (SQL: mission_crew ⋈ missions)."""
+
+    def __init__(self, use_case: AstronautUseCase):
+        self._uc = use_case
+        self.router = APIRouter(prefix="/api")
+        self.router.add_api_route("/astronauts", self.search, methods=["GET"], response_model=AstronautSearchResultDTO)
+        self.router.add_api_route("/astronauts/{astronaut_id}", self.profile, methods=["GET"],
+                                  response_model=AstronautProfileDTO)
+
+    async def search(self, q: str = "", limit: int = Query(50, ge=1, le=100)) -> AstronautSearchResultDTO:
+        try:
+            return await self._uc.search(q, limit)
+        except Exception as e:  # noqa: BLE001
+            raise (_search_unavailable(e) if q.strip() else _db_unavailable(e))
+
+    async def profile(self, astronaut_id: str, limit: int = Query(10, ge=1, le=100),
+                      offset: int = Query(0, ge=0)) -> AstronautProfileDTO:
+        try:
+            profile = await self._uc.profile(astronaut_id, limit, offset)
+        except Exception as e:  # noqa: BLE001
+            raise _db_unavailable(e)
+        if profile is None:
+            raise HTTPException(status_code=404, detail="Астронавта не знайдено")
+        return profile
 
 
 class MissionSearchRestController:
@@ -175,6 +204,23 @@ class GeneratorControlRestController:
                                                         "Зупиніть замір, щоб їх змінити.")
         self._gen.update(patch)
         return self._gen.status()
+
+
+class ShadowReadRestController:
+    """Фонове читання з БД: GET /api/reader — скільки читань виконується зараз, швидкість, затримка, повтори;
+    PUT /api/reader {"reads_per_second": 200} — повзунок на вкладці «Навантаження»."""
+
+    def __init__(self, reader: ShadowReadUseCase):
+        self._r = reader
+        self.router = APIRouter(prefix="/api")
+        self.router.add_api_route("/reader", self.get_status, methods=["GET"], response_model=ShadowReadStatusDTO)
+        self.router.add_api_route("/reader", self.update, methods=["PUT"], response_model=ShadowReadStatusDTO)
+
+    async def get_status(self) -> ShadowReadStatusDTO:
+        return self._r.status()
+
+    async def update(self, patch: ShadowReadSettingsPatch) -> ShadowReadStatusDTO:
+        return self._r.update(patch)
 
 
 class MetricsRestController:

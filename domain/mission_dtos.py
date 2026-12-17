@@ -6,6 +6,12 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 
+class CrewAssignmentDTO(BaseModel):
+    """Участь астронавта в місії: (Астронавт)-[:БРАВ_УЧАСТЬ_У {роль}]->(Місія)."""
+    astronaut_id: str
+    role: str = "член екіпажу"   # командир, пілот командного модуля…
+
+
 class MissionCreateRequest(BaseModel):
     name: str = Field(min_length=1)
     type: str  # напр. ROVER, ORBITER, CREWED
@@ -15,6 +21,9 @@ class MissionCreateRequest(BaseModel):
     launch_year: int = Field(ge=1950, le=2100)
     description: str = ""
     report: str = ""  # англомовний звіт місії -> Elasticsearch (analyzer: english)
+    # Екіпаж (таблиця mission_crew). Пишеться разом із місією в одній транзакції; при читанні
+    # заповнюється з БД або з пошукового індексу. Порожній — екіпажу немає (автоматичні апарати)
+    crew: List[CrewAssignmentDTO] = Field(default_factory=list)
 
 
 class MissionDTO(MissionCreateRequest):
@@ -33,10 +42,59 @@ class CelestialBodyDTO(BaseModel):
     kind: str      # планета, супутник…
 
 
+class LinkDTO(BaseModel):
+    kind: str      # broadcast | model3d | profile
+    label: str
+    url: str
+
+
+class AstronautDTO(BaseModel):
+    id: str
+    name: str             # українською, для UI
+    name_en: str          # для пошуку й посилань
+    country: str
+    agency_id: str
+    birth_year: Optional[int] = None
+    bio: str = ""         # англійською -> Elasticsearch (analyzer: english)
+    links: List[LinkDTO] = []
+
+
+class CrewMemberDTO(BaseModel):
+    astronaut: AstronautDTO
+    role: str
+
+
 class MissionDetailsDTO(MissionDTO):
-    """Місія разом із записами довідників (None — у довіднику такого id немає)."""
+    """Місія разом із записами довідників (None — у довіднику такого id немає), екіпажем і посиланнями."""
     agency: Optional[AgencyDTO] = None
     celestial_body: Optional[CelestialBodyDTO] = None
+    crew_members: List[CrewMemberDTO] = []
+    links: List[LinkDTO] = []
+
+
+class AstronautMissionDTO(BaseModel):
+    mission: MissionDTO
+    role: str
+
+
+class AstronautMissionsPageDTO(BaseModel):
+    total: int
+    items: List[AstronautMissionDTO]
+
+
+class AstronautProfileDTO(AstronautDTO):
+    """Профіль: біографія + місії астронавта (сторінка, від найранішої)."""
+    missions: AstronautMissionsPageDTO
+
+
+class AstronautHitDTO(BaseModel):
+    astronaut: AstronautDTO
+    highlights: Dict[str, List[str]] = {}
+
+
+class AstronautSearchResultDTO(BaseModel):
+    total: int
+    items: List[AstronautHitDTO]
 
 
 class MissionFilter(BaseModel):
@@ -94,7 +152,7 @@ class GeneratorSettingsPatch(BaseModel):
 
 class GeneratorStatusDTO(BaseModel):
     settings: GeneratorSettingsDTO
-    state: str                    # running | paused | retrying
+    state: str                    # running | partial | paused | retrying
     generated: int                # прийнято від джерела даних (згенеровано)
     inserted: int                 # підтверджено записаних у БД
     pending: int                  # у буфері: прийнято, але ще не записано
@@ -107,6 +165,37 @@ class GeneratorStatusDTO(BaseModel):
     last_error: Optional[str] = None
     last_error_at: Optional[str] = None
     retrying_since: Optional[str] = None
+    # Рядки, що чекають, поки вузол знову прийме запис: вузол -> кількість (уже входять у pending).
+    # Інші вузли тим часом пишуть далі (стан partial)
+    parked: Dict[str, int] = {}
+
+
+class ShadowReadSettingsDTO(BaseModel):
+    """Фонове («тіньове») читання з основної БД — навантаження на читання під час запису."""
+    reads_per_second: int = Field(default=0, ge=0, le=20_000)   # 0 — вимкнено
+    max_in_flight: int = Field(default=32, ge=1, le=256)        # більше одночасних читань — зайві пропускаються
+    repeat_ratio: float = Field(default=0.15, ge=0.0, le=0.2)   # частка навмисних повторів (вимога: ≤ 20 %)
+
+
+class ShadowReadSettingsPatch(BaseModel):
+    reads_per_second: Optional[int] = Field(default=None, ge=0, le=20_000)
+    max_in_flight: Optional[int] = Field(default=None, ge=1, le=256)
+    repeat_ratio: Optional[float] = Field(default=None, ge=0.0, le=0.2)
+
+
+class ShadowReadStatusDTO(BaseModel):
+    settings: ShadowReadSettingsDTO
+    in_flight: int                 # читань, що виконуються зараз
+    completed: int                 # усього виконано (з помилками)
+    errors: int
+    skipped: int                   # не запущено: уже max_in_flight одночасних (БД не встигає)
+    repeats: int                   # запитів, які вже виконувались раніше
+    repeat_pct: float              # repeats / completed, %
+    reads_per_second: float        # фактично за останні 10 с
+    latency_avg_ms: Optional[float] = None   # за останні 10 с
+    latency_p95_ms: Optional[float] = None
+    by_kind: Dict[str, int] = {}   # скільки читань кожного виду
+    last_error: Optional[str] = None
 
 
 class MetricSampleDTO(BaseModel):

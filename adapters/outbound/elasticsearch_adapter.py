@@ -8,8 +8,11 @@ from typing import Any, Dict, List
 from elasticsearch import AsyncElasticsearch
 from elasticsearch.helpers import async_bulk
 
-from application.mission_ports import MissionSearchPort
-from domain.mission_dtos import MissionDTO, MissionFilter, SearchHitDTO, SearchPageDTO
+from application.mission_ports import AstronautSearchPort, MissionSearchPort
+from domain.mission_dtos import (
+    AstronautDTO, AstronautHitDTO, AstronautSearchResultDTO, MissionDTO, MissionFilter, SearchHitDTO,
+    SearchPageDTO,
+)
 
 INDEX = "missions-v2"  # v2: додано report + english-аналізатор
 
@@ -23,6 +26,8 @@ _MAPPING = {
         "agency_id": {"type": "keyword", "normalizer": "lower"},
         "celestial_body_id": {"type": "keyword", "normalizer": "lower"},
         "launch_year": {"type": "integer"},
+        # Екіпаж — щоб результати пошуку мали ті самі дані, що й SQL; astronaut_id можна фільтрувати
+        "crew": {"properties": {"astronaut_id": {"type": "keyword"}, "role": {"type": "keyword", "index": False}}},
     }
 }
 _SETTINGS = {"analysis": {"normalizer": {"lower": {"type": "custom", "filter": ["lowercase"]}}}}
@@ -48,6 +53,10 @@ class ElasticsearchMissionSearchAdapter(MissionSearchPort):
     async def init_index(self) -> None:
         if not await self._es.indices.exists(index=self._index):
             await self._es.indices.create(index=self._index, mappings=_MAPPING, settings=_SETTINGS)
+        else:
+            # Індекс, створений до появи нових полів (напр. crew): додаємо їх до маппінгу. Нові поля
+            # додаються без переіндексації; змінити тип наявного поля так не можна — ES поверне помилку
+            await self._es.indices.put_mapping(index=self._index, properties=_MAPPING["properties"])
         self._ready = True
 
     async def _ensure_index(self) -> None:
@@ -55,6 +64,11 @@ class ElasticsearchMissionSearchAdapter(MissionSearchPort):
         Elasticsearch створив би його сам, без english-аналізатора."""
         if not self._ready:
             await self.init_index()
+
+    @property
+    def client(self) -> AsyncElasticsearch:
+        """Спільний клієнт для інших індексів того самого кластера (астронавти)."""
+        return self._es
 
     async def close(self) -> None:
         await self._es.close()
@@ -151,3 +165,44 @@ class ElasticsearchMissionSearchAdapter(MissionSearchPort):
         self._ready = False
         await self._es.indices.delete(index=self._index, ignore_unavailable=True)
         await self.init_index()
+
+
+ASTRONAUT_INDEX = "astronauts-v1"
+_ASTRONAUT_MAPPING = {
+    "properties": {
+        "name": {"type": "text"},                                   # українською — стандартний аналізатор
+        "name_en": {"type": "text", "analyzer": "english"},
+        "bio": {"type": "text", "analyzer": "english"},             # біографія: moon ≈ moons, walked ≈ walk
+        "country": {"type": "keyword"},
+        "agency_id": {"type": "keyword"},
+        "birth_year": {"type": "integer"},
+    }
+}
+
+
+class ElasticsearchAstronautSearchAdapter(AstronautSearchPort):
+    """Повнотекстовий пошук по біографіях астронавтів (окремий індекс, той самий кластер ES)."""
+
+    def __init__(self, es: AsyncElasticsearch, index: str = ASTRONAUT_INDEX):
+        self._es = es
+        self._index = index
+
+    async def index_many(self, astronauts: List[AstronautDTO]) -> None:
+        if not await self._es.indices.exists(index=self._index):
+            await self._es.indices.create(index=self._index, mappings=_ASTRONAUT_MAPPING)
+        actions = ({"_index": self._index, "_id": a.id, "_source": a.model_dump(exclude={"id", "links"})}
+                   for a in astronauts)
+        # refresh: довідник пишеться раз на старті, і пошук має бачити його одразу
+        await async_bulk(self._es, actions, refresh="wait_for")
+
+    async def search(self, text: str, limit: int) -> AstronautSearchResultDTO:
+        res = await self._es.search(
+            index=self._index, size=limit, track_total_hits=True,
+            query={"multi_match": {"query": text, "fields": ["name^3", "name_en^3", "bio"], "fuzziness": "AUTO"}},
+            highlight={"pre_tags": ["<mark>"], "post_tags": ["</mark>"], "encoder": "html",
+                       "fields": {"bio": {"fragment_size": 200, "number_of_fragments": 2}}})
+        hits = res["hits"]
+        return AstronautSearchResultDTO(
+            total=hits["total"]["value"],
+            items=[AstronautHitDTO(astronaut=AstronautDTO(id=h["_id"], **h["_source"]),
+                                   highlights=h.get("highlight", {})) for h in hits["hits"]])

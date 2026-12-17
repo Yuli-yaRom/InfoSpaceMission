@@ -71,7 +71,14 @@ class ResilienceService(ResilienceUseCase):
                 else:
                     self.log_event("warn", f"Вузол {n.node} недоступний ({n.error or 'немає відповіді'}); "
                                            f"його шардів: {n.shards}")
+                    if n.role == "coordinator":
+                        # Без координатора недоступна вся основна БД — це вже критичний збій
+                        log.error("Координатор %s недоступний: запис і читання основної БД неможливі "
+                                  "(пошук в Elasticsearch працює)", n.node)
             n.since = self._since.get(n.node)
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug("Вузли: %s", ", ".join(
+                f"{n.node} {n.latency_ms} мс" if n.up else f"{n.node} НЕДОСТУПНИЙ" for n in nodes))
         self._last = nodes
         return nodes
 

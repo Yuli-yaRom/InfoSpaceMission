@@ -9,7 +9,8 @@ from application.mission_ports import (
     MissionRepositoryPort, MissionSearchPort, MissionSearchUseCase,
     RecentQueriesPort, RecommendationCachePort, SearchCachePort,
 )
-from application.search_normalization import active_filters, cache_key
+from application.links import mission_links
+from application.search_normalization import active_filters, cache_key, normalize_query
 from application.search_sync import SearchSync
 from application.write_ledger import WriteLedger
 from domain.dtos import RecommendationDTO
@@ -36,7 +37,10 @@ class MissionQueryService(MissionQueryUseCase):
         return await self._repo.find_by_id(mission_id)
 
     async def get_details(self, mission_id: str) -> Optional[MissionDetailsDTO]:
-        return await self._repo.find_details(mission_id)
+        details = await self._repo.find_details(mission_id)
+        if details is not None:
+            details.links = mission_links(details)
+        return details
 
     async def get_stats(self) -> StatsDTO:
         return StatsDTO(total_documents=await self._repo.count())
@@ -71,6 +75,8 @@ class MissionCommandService(MissionCommandUseCase):
             return missions
         await self._repo.save_many(missions)
         self.ledger.add_inserted(len(missions))
+        log.info("Додано місій: %d (%s%s)", len(missions), ", ".join(m.name for m in missions[:3]),
+                 "…" if len(missions) > 3 else "")
         await self._index(missions)
         return missions
 
@@ -152,6 +158,8 @@ class MissionSearchService(MissionSearchUseCase):
     async def search(self, text: str, flt: MissionFilter) -> SearchResultDTO:
         started = time.perf_counter()
         key = cache_key(text, flt)
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug("Пошук «%s»: нормалізовано до %s → %s", text, normalize_query(text, flt), key)
         page: Optional[SearchPageDTO] = None
         try:
             page = await self._cache.get(key)
@@ -169,6 +177,8 @@ class MissionSearchService(MissionSearchUseCase):
         entry = RecentQueryDTO(query=text.strip(), filters=active_filters(flt), total=page.total,
                                status="Знайдено" if page.total else "Пусто", cache=status,
                                at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        log.info("Пошук «%s»%s → %s (%d), кеш %s, %.1f мс", entry.query,
+                 f" {entry.filters}" if entry.filters else "", entry.status, page.total, status, took_ms)
         try:
             await self._recent.push(entry, self._keep)
         except Exception:

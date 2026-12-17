@@ -30,7 +30,7 @@ say "Вимикаю ${WORKER} на ${DOWN_FOR} с"
 docker compose stop "$WORKER"
 for ((i = 0; i < DOWN_FOR; i += 10)); do
   sleep 10
-  curl -fsS "$APP/api/generator" | json '"  стан: %s · згенеровано %s · записано %s · у буфері %s · невдалих спроб %s" % (d["state"], d["generated"], d["inserted"], d["pending"], d["failed_attempts"])'
+  curl -fsS "$APP/api/generator" | json '"  стан: %s · згенеровано %s · записано %s · у буфері %s (з них чекають вузлів: %s) · невдалих спроб %s" % (d["state"], d["generated"], d["inserted"], d["pending"], d.get("parked") or "—", d["failed_attempts"])'
 done
 
 say "Повертаю ${WORKER}"

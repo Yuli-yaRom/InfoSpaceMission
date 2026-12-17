@@ -133,10 +133,14 @@ services:
       GENERATOR_RATE: "100"
       GENERATOR_BUFFER: "100000"
       SPOOL_DIR: /app/spool   # незаписаний буфер і черга доіндексації (docs/resilience.md)
+      # Логи: рівні — config/logging.yaml (змонтовано нижче, зміна → `docker compose restart app`);
+      # LOG_LEVEL=DEBUG docker compose up -d app — DEBUG без редагування файлу
+      LOG_LEVEL: ${LOG_LEVEL:-}
     ports:
       - "8000:8000"
     volumes:
       - ./logs:/app/logs
+      - ./config:/app/config:ro   # налаштування логів
       - ./backups:/app/backups   # резервні копії — на диску комп'ютера, а не в томі Docker
       - app_spool:/app/spool
 

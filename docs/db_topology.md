@@ -40,6 +40,7 @@ flowchart LR
 | `db.missions.getShardDistribution()` | `GET /api/sharding/distribution` (view `citus_shards` + `run_command_on_shards`) |
 | `explain()`: `SINGLE_SHARD` vs `SHARD_MERGE` | `GET /api/sharding/explain`: `Task Count: 1` vs `Task Count: 3` |
 | orphan documents під час міграції chunks | осиротілі розміщення шардів під час `citus_move_shard_placement` |
+| вкладений масив `crew` у документі місії | таблиця `mission_crew`, колокована з `missions` (той самий шард), + reference table `astronauts` — див. docs/orm.md |
 
 ## 3. Ключ шардування: `id` (хеш)
 
@@ -56,9 +57,11 @@ flowchart LR
 диску, скільки займає таблиця). Краще зупинити застосунок, щоб генератор не чекав на блокування:
 ```bash
 docker compose stop app
-docker compose exec citus-coordinator psql -U space -c "SELECT alter_distributed_table('missions', shard_count := 3)"
+docker compose exec citus-coordinator psql -U space -c "SELECT alter_distributed_table('missions', shard_count := 3, cascade_to_colocated := true)"
 docker compose start app
 ```
+`cascade_to_colocated` перерозподіляє разом із `missions` колоковану таблицю екіпажів `mission_crew`, щоб екіпаж
+лишився в тому самому шарді, що й місія.
 Інший шлях — почати з порожніх томів (`docker compose down -v`), тоді застосунок одразу створить 3 шарди.
 
 **Чому `id`:**
@@ -195,8 +198,15 @@ EXPLAIN SELECT count(*) FROM missions WHERE celestial_body_id = 'mars';
   на старті виконується переіндексація з SQL.
 
 **Redis:**
-- Нормалізація запиту (`application/search_normalization.py`): нижній регістр, без пунктуації, слова відсортовані,
-  плюс відсортовані фільтри й пагінація → `search:<sha1>`. `"Rover, LANDING!"` і `"landing rover"` — один ключ.
+- Нормалізація запиту (`application/search_normalization.py`): ключ будується з тих самих термів, за якими шукає
+  Elasticsearch, — локальна копія аналізатора `english` (`application/english_analyzer.py`: токенізація,
+  присвійне `'s`, нижній регістр, стоп-слова `_english_`, стемер Портера). Терми сортуються, додаються
+  відсортовані фільтри й пагінація → `search:<sha1>`. `"Landing rovers on Mars!"`, `"mars rover landed"` і
+  `"the rover's landing"` — один ключ (`q=land mar rover`), бо для ES це один запит; українські словоформи
+  (`марсохід` / `марсоходи`) — різні ключі, бо аналізатор `english` їх не стемить.
+  Стемер звірено з ES 8.11 на 7364 словах без жодної розбіжності; аналіз локальний (не `_analyze`), тож кеш
+  відповідає й тоді, коли Elasticsearch недоступний. Запит без термів (`"the"`, `"!!!"`) має окремий ключ:
+  ES не знаходить нічого, а порожній запит повертає всі місії.
 - Cache-aside: `GET search:<hash>` → промах → Elasticsearch → `SET … EX 300` (TTL 5 хв, `SEARCH_CACHE_TTL`).
   Компроміс: новий документ може не з'явитися в закешованому результаті до 5 хв.
 - Останні запити: `LPUSH recent_queries <json>` + `LTRIM recent_queries 0 19` — 20 останніх, зі статусом

@@ -11,6 +11,8 @@
   SPOOL_DIR      -> тека для стану, що переживає падіння застосунку: копія буфера генератора і черга
                     доіндексації (docs/resilience.md)                  інакше — лише в пам'яті
   GENERATOR_RATE, GENERATOR_BUFFER -> початкова швидкість генератора і розмір буфера (рядків)
+  LOG_CONFIG, LOG_LEVEL -> файл налаштувань логів (типово config/logging.yaml) і рівень модулів застосунку
+  READER_RATE -> початкова швидкість фонового читання з БД (читань/с, типово 0 — вимкнено)
 """
 import asyncio
 import logging
@@ -23,34 +25,36 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from adapters.inbound.rest_api import (
-    BenchmarkRestController, DataAdminRestController, GeneratorControlRestController,
+    AstronautRestController, BenchmarkRestController, DataAdminRestController, GeneratorControlRestController,
     MetricsRestController, MissionQueryRestController, MissionRestController,
-    MissionSearchRestController, ResilienceRestController, SearchSyncRestController, ShardingRestController,
+    MissionSearchRestController, ResilienceRestController, SearchSyncRestController, ShadowReadRestController,
+    ShardingRestController,
 )
 from adapters.outbound.benchmark_store import make_store
 from adapters.outbound.fake_generator import FakeGeneratorAdapter
 from adapters.outbound.in_memory_mission_repository import (
-    InMemoryMissionRepository, InMemoryMissionSearch, InMemoryRecentQueries,
-    InMemoryRecommendationCache, InMemorySearchCache,
+    InMemoryAstronautRepository, InMemoryAstronautSearch, InMemoryMissionRepository, InMemoryMissionSearch,
+    InMemoryRecentQueries, InMemoryRecommendationCache, InMemorySearchCache,
 )
-from adapters.outbound.seed_data import seed_requests
+from adapters.outbound.seed_data import seed_missions
 from adapters.outbound.state_files import FileBufferJournal, FileSearchBacklog, InMemorySearchBacklog
+from application.astronaut_service import AstronautService
 from application.benchmark_service import BenchmarkService
 from application.data_admin_service import DataAdminService
 from application.load_metrics import MetricsRecorder
 from application.mapreduce_service import MapReduceService, ShardingService
-from application.mission_ports import ClusterHealthPort
+from application.mission_ports import ClusterHealthPort, WriteRouterPort
 from application.mission_services import (
     MissionCommandService, MissionQueryService, MissionSearchService, RecommendationService,
 )
 from application.resilience_service import ResilienceService
 from application.search_sync import SearchSync
+from application.seed_service import ensure_seed_missions
+from application.shadow_reader import ShadowReader
 from application.write_ledger import WriteLedger
-from domain.mission_dtos import GeneratorSettingsDTO
+from domain.mission_dtos import GeneratorSettingsDTO, ShadowReadSettingsDTO
 
-logging.basicConfig(level=logging.INFO)
-# Клієнт Elasticsearch логує кожен bulk-запит — під навантаженням це тисячі рядків логу за хвилину
-logging.getLogger("elastic_transport.transport").setLevel(logging.WARNING)
+# Рівні й обробники логів задає config/logging.yaml (застосовується під час запуску, див. кінець файлу)
 log = logging.getLogger("app")
 
 SEARCH_CACHE_TTL = int(os.getenv("SEARCH_CACHE_TTL", "300"))
@@ -86,12 +90,14 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
 
     # ---- Основне сховище (+ шардінг) ----
     if database_url:
-        from adapters.outbound.sql_mission_repository import SqlMissionRepository
+        from adapters.outbound.sql_mission_repository import SqlAstronautRepository, SqlMissionRepository
         repo = SqlMissionRepository(database_url)
+        astronaut_repo = SqlAstronautRepository(repo.engine)
         startup.append(lambda: _retry("SQL", repo.init_schema))
         shutdown.append(repo.close)
     else:
         repo = InMemoryMissionRepository()
+        astronaut_repo = InMemoryAstronautRepository(repo)
 
     topology = "у пам'яті (імітація 3 вузлів)"
     if database_url and (citus_workers or single_node):
@@ -115,8 +121,11 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
 
     # ---- Пошук ----
     if es_url:
-        from adapters.outbound.elasticsearch_adapter import ElasticsearchMissionSearchAdapter
+        from adapters.outbound.elasticsearch_adapter import (
+            ElasticsearchAstronautSearchAdapter, ElasticsearchMissionSearchAdapter,
+        )
         search = ElasticsearchMissionSearchAdapter(es_url)
+        astronaut_search = ElasticsearchAstronautSearchAdapter(search.client)
 
         async def init_search() -> None:
             try:
@@ -129,6 +138,7 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
         shutdown.append(search.close)
     else:
         search = InMemoryMissionSearch()
+        astronaut_search = InMemoryAstronautSearch()
 
     # ---- Кеш ----
     if redis_url:
@@ -153,7 +163,9 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
     generator = FakeGeneratorAdapter(
         commands, GeneratorSettingsDTO(docs_per_second=int(os.getenv("GENERATOR_RATE", "100"))),
         buffer_limit=int(os.getenv("GENERATOR_BUFFER", "100000")),
-        journal=FileBufferJournal(f"{spool_dir}/buffer") if spool_dir else None)
+        journal=FileBufferJournal(f"{spool_dir}/buffer") if spool_dir else None,
+        # Запис по вузлах: відмова одного воркера не зупиняє запис на інші (без Citus — пачка цілком)
+        router=shards if isinstance(shards, WriteRouterPort) else None)
     recorder = MetricsRecorder(repo, generator, ledger)
     resilience = ResilienceService(repo, ledger, generator, health, shards)
     generator.on_event = resilience.log_event
@@ -161,16 +173,30 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
     benchmarks = BenchmarkService(generator, recorder, ledger, make_store(benchmark_file), health, topology)
     admin = DataAdminService(repo, search, search_cache, rec_cache, ledger, generator, sync)
 
+    astronauts = AstronautService(astronaut_repo, astronaut_search)
+    reader_settings = ShadowReadSettingsDTO(reads_per_second=int(os.getenv("READER_RATE", "0")))
+    if database_url:
+        # Окремий процес ОС зі своїми з'єднаннями (до 15) і своїм ядром: фонове читання не гальмує
+        # запис і відповіді API (adapters/outbound/reader_process.py)
+        from adapters.outbound.reader_process import ShadowReaderProcess
+        reader = ShadowReaderProcess(database_url, reader_settings)
+    else:
+        reader = ShadowReader(repo, astronaut_repo, reader_settings)
+
     async def seed_if_empty() -> bool:
-        """False — БД зараз не може порахувати рядки (напр. недоступний воркер)."""
+        """Реальні місії з екіпажами, яких ще немає в БД. False — БД зараз недоступна (напр. воркер)."""
         try:
-            if await repo.count() == 0:
-                await commands.create_missions(seed_requests())
+            seeds = seed_missions()
+            if await ensure_seed_missions(repo, commands, seeds) == len(seeds):
                 sync.check_empty = False   # щойно проіндексовано; Elasticsearch покаже це за ~1 с
-            return True
         except Exception as e:  # noqa: BLE001
             log.warning("Дані поки недоступні (%s) — застосунок працює, спробуємо ще раз", type(e).__name__)
             return False
+        try:
+            await astronauts.sync_index()
+        except Exception as e:  # noqa: BLE001 — без індексу біографій працює все, крім пошуку астронавтів
+            log.warning("Біографії астронавтів не проіндексовано (%s)", type(e).__name__)
+        return True
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -194,7 +220,8 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
                 await asyncio.sleep(10)
 
         tasks = [asyncio.create_task(recorder.run()), asyncio.create_task(resilience.run()),
-                 asyncio.create_task(initial_count()), asyncio.create_task(sync.run())]
+                 asyncio.create_task(initial_count()), asyncio.create_task(sync.run()),
+                 asyncio.create_task(reader.run())]
         if run_generator:
             tasks.append(asyncio.create_task(generator.run()))
         yield
@@ -212,15 +239,18 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
         app.include_router(ShardingRestController(ShardingService(shards), MapReduceService(shards)).router)
     app.include_router(SearchSyncRestController(sync).router)
     app.include_router(MissionQueryRestController(MissionQueryService(repo)).router)
+    app.include_router(AstronautRestController(astronauts).router)
     app.include_router(MissionRestController(commands).router)
     app.include_router(GeneratorControlRestController(generator, locked=benchmarks.is_running).router)
     app.include_router(MetricsRestController(recorder).router)
+    app.include_router(ShadowReadRestController(reader).router)
     app.include_router(BenchmarkRestController(benchmarks).router)
     app.include_router(DataAdminRestController(admin).router)
     app.include_router(ResilienceRestController(resilience).router)
     app.state.generator, app.state.recorder, app.state.ledger = generator, recorder, ledger
     app.state.resilience, app.state.benchmarks, app.state.shards = resilience, benchmarks, shards
     app.state.topology = topology
+    app.state.reader = reader
     # Статика останньою, щоб не перекривала /api
     app.mount("/", StaticFiles(directory=Path(__file__).parent / "static", html=True), name="static")
     return app
@@ -230,4 +260,9 @@ app = create_app()
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("app:app", host="0.0.0.0", port=8000)
+
+    from logging_setup import configure_logging
+
+    configure_logging()
+    # log_config=None: uvicorn не перезаписує наші налаштування, його логи йдуть через ті самі обробники
+    uvicorn.run("app:app", host="0.0.0.0", port=8000, log_config=None)
