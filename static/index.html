@@ -487,6 +487,20 @@ docker compose exec citus-coordinator psql -U space -c "TRUNCATE missions"</code
     </div>
 
     <div class="card">
+      <h3 style="margin:0 0 8px">Запобіжники (circuit breaker)</h3>
+      <div class="table-wrap">
+        <table class="static">
+          <thead><tr><th>Залежність</th><th>Стан</th><th class="num">Помилок підряд</th><th class="num">Відкривався</th><th class="num">Відхилено одразу</th><th>Пробний запит</th><th>Остання помилка</th></tr></thead>
+          <tbody id="breaker-rows"></tbody>
+        </table>
+      </div>
+      <p class="hint">Після кількох помилок підряд залежність вважається недоступною: запити до неї не чекають
+        тайм-ауту, а одразу йдуть без неї (пошук — без кешу Redis; запис — без індексації, вона наздожене пізніше;
+        пошук при відкритому запобіжнику Elasticsearch — одразу 503 з поясненням). Через кілька секунд один пробний
+        запит перевіряє, чи залежність повернулась.</p>
+    </div>
+
+    <div class="card">
       <h3 style="margin:0 0 8px">Демонстрація: відключення шарда без втрати даних</h3>
       <ol class="steps">
         <li>Увімкніть запис (вкладка «Навантаження», напр. 2000 рядків/с) і натисніть

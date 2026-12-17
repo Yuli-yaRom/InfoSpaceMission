@@ -8,10 +8,12 @@ from application.mission_ports import (
     MapReduceUseCase, MetricsUseCase, MissionCommandUseCase, MissionQueryUseCase,
     MissionSearchUseCase, ResilienceUseCase, ShadowReadUseCase, ShardingUseCase,
 )
+from application.circuit_breaker import BreakerRegistry, CircuitOpenError
 from application.search_sync import SearchSync
 from domain.dtos import RecommendationDTO
 from domain.mission_dtos import (
-    AstronautProfileDTO, AstronautSearchResultDTO, BenchmarkRunDTO, BenchmarkStartRequest, ClusterEventDTO, DeleteResultDTO, ExplainDTO,
+    AstronautProfileDTO, AstronautSearchResultDTO, BenchmarkRunDTO, BenchmarkStartRequest, BreakerStatusDTO,
+    ClusterEventDTO, DeleteResultDTO, ExplainDTO,
     GeneratorSettingsPatch, GeneratorStatusDTO, MapReduceResultDTO, MetricSampleDTO,
     MissionCreateRequest, MissionDetailsDTO, MissionDTO, MissionFilter, MissionPageDTO, NodeHealthDTO,
     RecentQueryDTO, ResilienceCheckDTO, ResilienceSnapshotDTO, SearchResultDTO, ShadowReadSettingsPatch,
@@ -30,6 +32,8 @@ def _search_unavailable(e: Exception) -> HTTPException:
         # Не помилка ES, а захист від перевантаження: клієнт може повторити за секунду
         return HTTPException(status_code=503, headers={"Retry-After": "1"},
                              detail=f"Пошук перевантажений ({e}) — спробуйте ще раз за секунду")
+    if isinstance(e, CircuitOpenError):   # відповідь одразу, без очікування тайм-ауту Elasticsearch
+        return HTTPException(status_code=503, detail=f"Пошук тимчасово недоступний: {e}")
     return HTTPException(status_code=503, detail=f"Пошук тимчасово недоступний: {type(e).__name__}")
 
 
@@ -351,6 +355,19 @@ class DataAdminRestController:
         if not res.deleted_rows:
             raise HTTPException(status_code=404, detail="Місію не знайдено")
         return res
+
+
+class BreakerRestController:
+    """GET /api/cluster/breakers — стан запобіжників (circuit breaker) Redis і Elasticsearch."""
+
+    def __init__(self, registry: BreakerRegistry):
+        self._reg = registry
+        self.router = APIRouter(prefix="/api")
+        self.router.add_api_route("/cluster/breakers", self.list, methods=["GET"],
+                                  response_model=List[BreakerStatusDTO])
+
+    async def list(self) -> List[BreakerStatusDTO]:
+        return self._reg.statuses()
 
 
 class ResilienceRestController:

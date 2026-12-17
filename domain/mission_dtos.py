@@ -312,6 +312,20 @@ class NodeHealthDTO(BaseModel):
     since: Optional[str] = None   # коли змінився стан
 
 
+class BreakerStatusDTO(BaseModel):
+    """Запобіжник (circuit breaker) залежності — Redis або Elasticsearch."""
+    name: str
+    state: str                    # closed | open | half_open
+    failures: int = 0             # помилок підряд
+    failure_threshold: int
+    open_seconds: float
+    opened_at: Optional[str] = None
+    retry_in_s: float = 0.0       # через скільки секунд пробний запит
+    trips: int = 0                # скільки разів відкривався
+    rejected: int = 0             # запитів відхилено одразу, без очікування тайм-ауту
+    last_error: Optional[str] = None
+
+
 class ClusterEventDTO(BaseModel):
     at: str
     level: str                    # info | warn | ok

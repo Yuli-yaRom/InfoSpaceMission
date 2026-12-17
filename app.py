@@ -26,7 +26,8 @@ from fastapi.staticfiles import StaticFiles
 
 from adapters.inbound.load_shedding import ReadBulkhead
 from adapters.inbound.rest_api import (
-    AstronautRestController, BenchmarkRestController, DataAdminRestController, GeneratorControlRestController,
+    AstronautRestController, BenchmarkRestController, BreakerRestController, DataAdminRestController,
+    GeneratorControlRestController,
     MetricsRestController, MissionQueryRestController, MissionRestController,
     MissionSearchRestController, ResilienceRestController, SearchSyncRestController, ShadowReadRestController,
     ShardingRestController,
@@ -41,6 +42,7 @@ from adapters.outbound.seed_data import seed_missions
 from adapters.outbound.state_files import FileBufferJournal, FileSearchBacklog, InMemorySearchBacklog
 from application.astronaut_service import AstronautService
 from application.benchmark_service import BenchmarkService
+from application.circuit_breaker import BreakerRegistry, CircuitBreaker, Guarded
 from application.data_admin_service import DataAdminService
 from application.load_metrics import MetricsRecorder
 from application.mapreduce_service import MapReduceService, ShardingService
@@ -59,6 +61,9 @@ from domain.mission_dtos import GeneratorSettingsDTO, ShadowReadSettingsDTO
 log = logging.getLogger("app")
 
 SEARCH_CACHE_TTL = int(os.getenv("SEARCH_CACHE_TTL", "300"))
+# Запобіжники: після стількох помилок підряд залежність вважається недоступною на BREAKER_OPEN_S секунд
+BREAKER_FAILURES = int(os.getenv("BREAKER_FAILURES", "3"))
+BREAKER_OPEN_S = float(os.getenv("BREAKER_OPEN_S", "15"))
 
 
 async def _retry(name: str, fn: Callable, attempts: int = 30, delay: float = 2.0):
@@ -157,6 +162,16 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
         search_cache = InMemorySearchCache()
         recent = InMemoryRecentQueries()
 
+    # ---- Запобіжники (circuit breaker): один на кожну залежність, спільний для всіх її адаптерів ----
+    breakers = BreakerRegistry()
+    es_breaker = breakers.add(CircuitBreaker("Elasticsearch", BREAKER_FAILURES, BREAKER_OPEN_S))
+    redis_breaker = breakers.add(CircuitBreaker("Redis", BREAKER_FAILURES, BREAKER_OPEN_S))
+    search = Guarded(search, es_breaker, bypass=("close", "init_index", "client"))
+    astronaut_search = Guarded(astronaut_search, es_breaker)
+    rec_cache = Guarded(rec_cache, redis_breaker)
+    search_cache = Guarded(search_cache, redis_breaker)
+    recent = Guarded(recent, redis_breaker)
+
     ledger = WriteLedger()
     sync = SearchSync(repo, search, FileSearchBacklog(f"{spool_dir}/search_backlog.txt") if spool_dir
                       else InMemorySearchBacklog())
@@ -170,6 +185,7 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
     recorder = MetricsRecorder(repo, generator, ledger)
     resilience = ResilienceService(repo, ledger, generator, health, shards)
     generator.on_event = resilience.log_event
+    es_breaker.on_event = redis_breaker.on_event = resilience.log_event
     sync.on_event = resilience.log_event
     benchmarks = BenchmarkService(generator, recorder, ledger, make_store(benchmark_file), health, topology)
     admin = DataAdminService(repo, search, search_cache, rec_cache, ledger, generator, sync)
@@ -269,10 +285,12 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
     app.include_router(BenchmarkRestController(benchmarks).router)
     app.include_router(DataAdminRestController(admin).router)
     app.include_router(ResilienceRestController(resilience).router)
+    app.include_router(BreakerRestController(breakers).router)
     app.state.generator, app.state.recorder, app.state.ledger = generator, recorder, ledger
     app.state.resilience, app.state.benchmarks, app.state.shards = resilience, benchmarks, shards
     app.state.topology = topology
     app.state.reader = reader
+    app.state.breakers = breakers
     # Статика останньою, щоб не перекривала /api
     app.mount("/", StaticFiles(directory=Path(__file__).parent / "static", html=True), name="static")
     return app

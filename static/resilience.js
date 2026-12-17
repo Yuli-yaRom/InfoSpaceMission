@@ -47,6 +47,26 @@
     } catch (_) {}
   }
 
+  const BREAKER_UA = { closed: 'працює', open: 'відкрито', half_open: 'пробний запит' };
+  async function loadBreakers() {
+    try {
+      const list = await (await fetch('/api/cluster/breakers')).json();
+      const tb = $('breaker-rows'); tb.replaceChildren();
+      for (const b of list) {
+        const tr = el('tr');
+        const st = el('td');
+        st.appendChild(el('span', { class: 'state ' + (b.state === 'closed' ? 'up' : b.state === 'open' ? 'down' : 'retrying') },
+                          BREAKER_UA[b.state] || b.state));
+        tr.append(el('td', {}, b.name), st,
+          el('td', { class: 'num' }, `${b.failures} / ${b.failure_threshold}`),
+          el('td', { class: 'num' }, fmt(b.trips)), el('td', { class: 'num' }, fmt(b.rejected)),
+          el('td', {}, b.state === 'open' ? `через ${Math.ceil(b.retry_in_s)} с` : b.state === 'half_open' ? 'зараз' : '–'),
+          el('td', { style: 'white-space:normal;color:var(--muted);font-size:12px' }, b.last_error || ''));
+        tb.appendChild(tr);
+      }
+    } catch (_) {}
+  }
+
   async function loadEvents() {
     try {
       const evs = await (await fetch('/api/cluster/events?limit=50')).json();
@@ -118,7 +138,7 @@
     loadEvents();
   });
 
-  const refresh = () => { loadNodes(); loadGen(); loadEvents(); };
+  const refresh = () => { loadNodes(); loadGen(); loadBreakers(); loadEvents(); };
   document.querySelector('#tabs button[data-tab="resilience"]').addEventListener('click', refresh);
   setInterval(() => { if (tabActive()) refresh(); }, 2000);
 })();
