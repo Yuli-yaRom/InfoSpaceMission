@@ -44,6 +44,13 @@
       for (const [node, n] of Object.entries(st.spilled || {})) add(fmt(n), `вивантажено на диск для ${node}`);
       for (const [node, n] of Object.entries(st.staged || {})) add(fmt(n), `у missions_overflow для ${node}`);
       if (st.discarded) add(fmt(st.discarded), 'відкинуто адміністратором');
+      if (st.journal_ok != null) {
+        const j = el('div');
+        j.append(el('span', { class: 'state ' + (st.journal_ok ? 'up' : 'down') },
+                        st.journal_ok ? 'пишеться' : 'недоступна'),
+                 el('span', { style: 'display:block' }, st.journal_ok ? 'копія буфера на диску' : 'копія буфера на диску недоступна'));
+        kv.appendChild(j);
+      }
       const pol = $('overflow-policy');
       if (document.activeElement !== pol) pol.value = st.settings.overflow_policy || 'alert';
       add(fmt(st.failed_attempts), 'невдалих спроб');
@@ -191,6 +198,7 @@
     try {
       const st = await (await fetch('/api/generator')).json();
       overflow = st.overflow;
+      $('journal-header').hidden = st.journal_ok !== false;
       for (const id of ['overflow-header', 'overflow-res']) {
         const box = $(id);
         box.hidden = !overflow;

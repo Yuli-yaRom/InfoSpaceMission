@@ -246,6 +246,9 @@ class GeneratorStatusDTO(BaseModel):
     staged: Dict[str, int] = {}
     discarded: int = 0            # рядків відкинуто адміністратором («Очистити чергу вузла»)
     memory_pending: int = 0       # з pending — у пам'яті; саме воно обмежене buffer_limit
+    # Копія буфера на диску: True — пишеться; False — не вдається (диск заповнений, немає прав): запис іде
+    # далі з пам'яті, але падіння застосунку втратить незаписані рядки; None — копію вимкнено (без SPOOL_DIR)
+    journal_ok: Optional[bool] = None
     overflow: Optional[OverflowAlertDTO] = None
 
 

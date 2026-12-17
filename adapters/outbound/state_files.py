@@ -17,13 +17,25 @@ from domain.mission_dtos import MissionDTO
 log = logging.getLogger(__name__)
 
 
+def _try_mkdir(d: Path) -> None:
+    """Тека недоступна (немає прав, диск, файл замість теки) — застосунок не падає: запис у неї
+    кидатиме OSError, і власник файлу (генератор, доіндексація) працює далі в пам'яті з попередженням."""
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        log.warning("Тека %s недоступна (%s) — стан у ній не зберігатиметься, доки її не виправлять", d, e)
+
+
 class FileBufferJournal(BufferJournalPort):
     """Одна пачка буфера — один файл JSONL. Пачку записано в БД — файл видаляється."""
 
     def __init__(self, directory: str):
         self._dir = Path(directory)
-        self._dir.mkdir(parents=True, exist_ok=True)
-        self._next = max((int(p.stem) for p in self._files()), default=0) + 1
+        _try_mkdir(self._dir)
+        try:
+            self._next = max((int(p.stem) for p in self._files()), default=0) + 1
+        except OSError:
+            self._next = 1
 
     def _files(self) -> List[Path]:
         return sorted(p for p in self._dir.glob("*.jsonl") if p.stem.isdigit())
@@ -34,6 +46,8 @@ class FileBufferJournal(BufferJournalPort):
         return key
 
     def append(self, key: str, rows: List[MissionDTO]) -> None:
+        if not self._dir.is_dir():   # теку прибрали або її не вдалося створити на старті — ще раз
+            self._dir.mkdir(parents=True, exist_ok=True)
         with open(self._dir / f"{key}.jsonl", "a", encoding="utf-8") as f:
             f.write("".join(m.model_dump_json() + "\n" for m in rows))
 
@@ -65,7 +79,7 @@ class FileOverflowSpill(OverflowSpillPort):
 
     def __init__(self, directory: str):
         self._dir = Path(directory)
-        self._dir.mkdir(parents=True, exist_ok=True)
+        _try_mkdir(self._dir)
 
     def _node_dir(self, node: str) -> Path:
         # Ім'я вузла (host:port) — не завжди допустиме ім'я теки; справжнє ім'я — у файлі node.txt
@@ -89,6 +103,8 @@ class FileOverflowSpill(OverflowSpillPort):
 
     def list(self) -> List[Tuple[str, str, int]]:
         out = []
+        if not self._dir.is_dir():
+            return out
         for d in sorted(p for p in self._dir.iterdir() if p.is_dir()):
             name_file = d / "node.txt"
             if not name_file.exists():
@@ -115,12 +131,16 @@ class FileOverflowSpill(OverflowSpillPort):
 class FileSearchBacklog(SearchBacklogPort):
     def __init__(self, path: str):
         self._path = Path(path)
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+        _try_mkdir(self._path.parent)
 
     def load(self) -> Tuple[List[str], bool]:
-        if not self._path.exists():
+        try:
+            if not self._path.exists():
+                return [], False
+            lines = self._path.read_text(encoding="utf-8").split()
+        except OSError as e:
+            log.warning("Черга доіндексації %s не читається (%s) — починаємо з порожньої", self._path, e)
             return [], False
-        lines = self._path.read_text(encoding="utf-8").split()
         return [x for x in lines if x != "*"], "*" in lines
 
     def add(self, ids: List[str]) -> None:

@@ -136,6 +136,10 @@
     <div class="stat"><span id="stat-state" class="state paused">–</span><span id="stat-pending">генератор</span></div>
   </div>
 </header>
+<div class="overflow-banner full" id="journal-header" hidden role="alert">
+  <span><b>Копія буфера на диску недоступна</b> — запис у БД триває з пам'яті, але падіння застосунку
+    втратить ще не записані рядки. Перевірте місце на диску й права на теку SPOOL_DIR.</span>
+</div>
 <div class="overflow-banner" id="overflow-header" hidden role="alert">
   <span id="overflow-header-text"></span>
   <div class="actions"><button class="btn secondary" id="overflow-goto">Вирішити на вкладці «Відмовостійкість»</button></div>

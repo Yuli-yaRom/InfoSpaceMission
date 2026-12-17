@@ -259,7 +259,8 @@ class FakeGeneratorAdapter(GeneratorControlPort):
             last_error_at=self._last_error_at, retrying_since=self._retrying_since_iso,
             parked=dict(self._parked_rows), spilled={k: v for k, v in self._spilled_rows.items() if v},
             staged={k: v for k, v in self._staged_rows.items() if v}, discarded=self.discarded,
-            memory_pending=self.memory_pending, overflow=self._overflow_status())
+            memory_pending=self.memory_pending, overflow=self._overflow_status(),
+            journal_ok=None if self._journal is None else not self._journal_failed)
 
     def forget_ids(self) -> None:
         self._ids.clear()
@@ -378,13 +379,18 @@ class FakeGeneratorAdapter(GeneratorControlPort):
                 batch.key = self._journal.new_key()
                 rows = batch.rows
             self._journal.append(batch.key, rows)
-            self._journal_failed = False
         except OSError as e:   # напр. диск заповнений: пишемо далі, але попереджаємо
             if not self._journal_failed:
                 self._journal_failed = True
                 self.on_event("warn", f"Буфер не зберігається на диск ({e}) — падіння застосунку "
                                       f"призведе до втрати незаписаних рядків")
                 log.error("Буфер генератора не зберігається на диск: %s — ризик втрати незаписаних рядків", e)
+            return
+        if self._journal_failed:
+            self._journal_failed = False
+            self.on_event("ok", "Копія буфера на диску знову пишеться (пачки, що були в пам'яті під час збою, "
+                                "копії не мають, доки не запишуться)")
+            log.info("Буфер генератора знову зберігається на диск")
 
     def _forget(self, batch: _Batch) -> None:
         if self._journal is None or batch.key is None:

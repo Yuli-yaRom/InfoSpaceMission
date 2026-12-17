@@ -34,6 +34,7 @@ class SearchSync:
         self._full_requests = 0       # щоб запит, який надійшов під час перебудови, не загубився
         self._rebuilding = False
         self._failing = False
+        self._backlog_failed = False  # черга на диску не пишеться — тримаємо її лише в пам'яті
         self.check_empty = True       # один раз перевірити: індекс порожній, а SQL — ні?
 
     # ---------- Що треба доіндексувати ----------
@@ -47,13 +48,28 @@ class SearchSync:
         if len(self._ids) > self._max_ids:
             self.mark_full()
         else:
-            self._backlog.add(new)
+            self._save(self._backlog.add, new)
 
     def mark_full(self) -> None:
         self._full = True
         self._full_requests += 1
         self._ids.clear()
-        self._backlog.replace([], full=True)
+        self._save(self._backlog.replace, [], full=True)
+
+    def _save(self, fn, *args, **kwargs) -> None:
+        """Збереження черги на диск. Не вдалося (диск заповнений, немає прав) — працюємо далі з чергою в
+        пам'яті: доіндексація відбудеться, але не переживе перезапуск застосунку."""
+        try:
+            fn(*args, **kwargs)
+        except OSError as e:
+            if not self._backlog_failed:
+                self._backlog_failed = True
+                self.on_event("warn", f"Черга доіндексації не зберігається на диск ({e}) — тримаємо її в пам'яті")
+                log.error("Черга доіндексації не зберігається на диск: %s", e)
+            return
+        if self._backlog_failed:
+            self._backlog_failed = False
+            self.on_event("ok", "Черга доіндексації знову зберігається на диск")
 
     def status(self) -> SearchSyncStatusDTO:
         return SearchSyncStatusDTO(pending=len(self._ids), full=self._full, rebuilding=self._rebuilding)
@@ -87,7 +103,7 @@ class SearchSync:
             self._ids.difference_update(set(ids) - changed)
             done += len(ids) - len(changed)
             await asyncio.sleep(0)
-        self._backlog.replace(list(self._ids), full=self._full)
+        self._save(self._backlog.replace, list(self._ids), full=self._full)
         if not self._full:
             self.on_event("ok", f"Пошуковий індекс наздогнав БД: опрацьовано {done} місій")
 
