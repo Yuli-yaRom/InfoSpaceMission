@@ -123,6 +123,17 @@ class StatsDTO(BaseModel):
     pending: int = 0              # рядки в буфері генератора, ще не записані в БД
     db_size_bytes: Optional[int] = None
     generator_state: str = "paused"
+    # Від старту застосунку: скільки рядків згенерувало джерело (генератор) і скільки з них БД підтвердила
+    generated_total: int = 0
+    saved_total: int = 0
+    generated_rate: float = 0.0
+    # Швидкість, виміряна самою БД: count(*) за created_at у вікні DB_RATE_WINDOW с, що закінчилось
+    # DB_RATE_LAG с тому (пачка отримує час на початку транзакції, а видно її після коміту).
+    # app_rate_same_window — лічильник застосунку за те саме вікно, для порівняння
+    db_insert_rate: Optional[float] = None
+    app_rate_same_window: Optional[float] = None
+    db_rate_window_s: float = 10.0
+    db_rate_lag_s: float = 5.0
 
 
 class GeneratorSettingsDTO(BaseModel):
@@ -212,6 +223,10 @@ class MetricSampleDTO(BaseModel):
     db_size_bytes: Optional[int] = None
     target_rate: Optional[float] = None    # None — режим «максимум»
     state: str = "running"
+    generate_rate: float = 0.0             # рядків/с, які згенерувало джерело (до запису в БД)
+    # Швидкість за самою БД (count за created_at) — останній замір; стосується вікна, що закінчилось
+    # db_rate_lag_s с тому, тож на графіку малюється зі зсувом
+    db_insert_rate: Optional[float] = None
 
 
 class BenchmarkStartRequest(BaseModel):

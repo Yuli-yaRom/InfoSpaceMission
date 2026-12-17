@@ -209,8 +209,12 @@
     if (pts.some(s => s.delete_rate > 0)) series.push({ name: 'DELETE, рядків/с', color: 'var(--series-3)', points: xy('delete_rate') });
     if (pts.some(s => s.target_rate != null && s.target_rate > 0))
       series.push({ name: 'задана швидкість', color: 'var(--muted)', dash: true, points: pts.map(s => [s.t, s.target_rate]) });
+    // Замір БД стосується вікна (t − 15 с, t − 5 с] — ставимо точку в його середину (DB_RATE_LAG + WINDOW / 2)
+    const DB_SHIFT = 10;
+    const dbPts = pts.filter(s => s.db_insert_rate != null).map(s => [s.t - DB_SHIFT, s.db_insert_rate]);
+    if (dbPts.length) series.splice(1, 0, { name: 'за БД (count за created_at)', color: 'var(--series-4)', points: dbPts });
     Charts.lineChart($('chart-rate'), { series, xFmt: clock, yFmt: num, label: 'Швидкість запису', height: 240,
-                                        empty: 'Ще немає вимірювань — точка з\'являється кожні 2 с' });
+                                        empty: 'Ще немає вимірювань — точка з\'являється щосекунди' });
 
     const lat = [{ name: 'запис у БД', color: 'var(--series-1)', points: xy('sql_batch_ms') }];
     if (pts.some(s => s.es_batch_ms != null)) lat.push({ name: 'індексація в Elasticsearch', color: 'var(--series-2)', points: xy('es_batch_ms') });
@@ -381,5 +385,5 @@
   document.querySelector('#tabs button[data-tab="load"]').addEventListener('click', () => {
     loadGenerator(); loadReader(); loadBench(); loadCurrent(); setTimeout(() => { loadMetrics(); drawBenchChart(); });
   });
-  setInterval(() => { if (tabActive()) { loadGenerator(); loadReader(); loadMetrics(); loadCurrent(); } }, 2000);
+  setInterval(() => { if (tabActive()) { loadGenerator(); loadReader(); loadMetrics(); loadCurrent(); } }, 1000);
 })();

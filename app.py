@@ -219,7 +219,18 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
                     log.warning("Початковий count(*) не вдався (%s) — повторимо за 10 с", e)
                 await asyncio.sleep(10)
 
+        async def created_at_index() -> None:
+            # Індекс для контрольної швидкості запису за БД; будується у фоні, запис не зупиняється
+            while True:
+                try:
+                    await repo.ensure_created_at_index()
+                    return
+                except Exception as e:  # noqa: BLE001
+                    log.warning("Індекс на created_at не побудовано (%s) — повторимо за 60 с", e)
+                await asyncio.sleep(60)
+
         tasks = [asyncio.create_task(recorder.run()), asyncio.create_task(resilience.run()),
+                 asyncio.create_task(created_at_index()),
                  asyncio.create_task(initial_count()), asyncio.create_task(sync.run()),
                  asyncio.create_task(reader.run())]
         if run_generator:
