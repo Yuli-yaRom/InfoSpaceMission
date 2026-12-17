@@ -7,7 +7,8 @@ from domain.mission_dtos import (
     GeneratorSettingsDTO, GeneratorSettingsPatch, GeneratorStatusDTO, MapReduceResultDTO, MissionDetailsDTO,
     MetricSampleDTO, MissionCreateRequest, MissionDTO, MissionFilter, MissionPageDTO,
     NodeHealthDTO, RecentQueryDTO, ResilienceCheckDTO, ResilienceSnapshotDTO, SearchPageDTO,
-    SearchResultDTO, ShardDistributionDTO, StatsDTO, VacuumResultDTO,
+    SearchResultDTO, ShadowReadSettingsDTO, ShadowReadSettingsPatch, ShadowReadStatusDTO, ShardDistributionDTO,
+    StatsDTO, VacuumResultDTO,
 )
 
 
@@ -143,6 +144,10 @@ class MissionRepositoryPort(ABC):
     @abstractmethod
     async def count_created_before(self, moment: Any) -> int:
         """Кількість рядків, вставлених не пізніше моменту `moment` (див. db_now)."""
+
+    @abstractmethod
+    async def sample_ids(self, n: int) -> List[str]:
+        """До n випадкових id наявних місій (для фонового читання); дешево навіть на сотнях мільйонів рядків."""
 
 
 class AstronautUseCase(ABC):
@@ -325,6 +330,19 @@ class GeneratorControlPort(ABC):
     @abstractmethod
     def deletes_held(self) -> AsyncContextManager[None]:
         """Не виконувати DELETE генератора, поки рахується таблиця (вставки тривають)."""
+
+
+class ShadowReadUseCase(ABC):
+    """Фонове читання з БД із регульованою швидкістю (повзунок) і лічильником поточних читань."""
+
+    @abstractmethod
+    def settings(self) -> ShadowReadSettingsDTO: ...
+
+    @abstractmethod
+    def update(self, patch: ShadowReadSettingsPatch) -> ShadowReadStatusDTO: ...
+
+    @abstractmethod
+    def status(self) -> ShadowReadStatusDTO: ...
 
 
 class WriteRouterPort(ABC):

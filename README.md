@@ -12,9 +12,9 @@ ORM-моделі та зв'язки — [docs/orm.md](docs/orm.md).
 
 | Сховище | Роль | Адаптер |
 |---|---|---|
-| **PostgreSQL + Citus** | Основне сховище; координатор + 3 воркери, 3 шарди за хешем `id` (по одному на воркер) (п. 13) | `adapters/outbound/sql_mission_repository.py`, `citus_cluster.py`, `citus_sharding_adapter.py` |
-| **Elasticsearch** | Повнотекстовий пошук (`english`-аналізатор, підсвічування), схожі місії (п. 15) | `adapters/outbound/elasticsearch_adapter.py` |
-| **Redis** | Кеш пошуку `search:<hash>` і рекомендацій (TTL 5 хв), останні запити (п. 15) | `adapters/outbound/redis_adapter.py` |
+| **PostgreSQL + Citus** | Основне сховище; координатор + 3 воркери, 3 шарди за хешем `id` (по одному на воркер) (п. 13). Екіпажі `mission_crew` колоковані з місіями, астронавти — reference table ([docs/orm.md](docs/orm.md)) | `adapters/outbound/sql_mission_repository.py`, `citus_cluster.py`, `citus_sharding_adapter.py` |
+| **Elasticsearch** | Повнотекстовий пошук (`english`-аналізатор, підсвічування), схожі місії, біографії астронавтів (п. 15) | `adapters/outbound/elasticsearch_adapter.py` |
+| **Redis** | Кеш пошуку `search:<hash>` (ключ — терми аналізатора `english`: словоформи й порядок слів не важать) і рекомендацій (TTL 5 хв), останні запити (п. 15) | `adapters/outbound/redis_adapter.py` |
 
 Запис: `POST /api/missions` → Citus (через координатор) → індексація в Elasticsearch.
 Пошук: Redis → (промах) → Elasticsearch → запис у Redis.
@@ -49,7 +49,9 @@ pytest
 | Заміри фіксованої тривалості, порівняння топологій | «Навантаження» → «Заміри», `/api/benchmarks` |
 | 1 вузол vs 3 воркери | `docker compose -f docker-compose.single.yml up --build` |
 | Часткове / повне видалення, VACUUM | «Навантаження» → «Видалення даних», `python -m tools.data_admin` |
-| Відключення шарда без втрати даних | вкладка «Відмовостійкість», `./scripts/outage_demo.sh citus-worker-2 60 2000` |
+| Відключення шарда без втрати даних; запис на інші воркери триває (черга вузла) | вкладка «Відмовостійкість», `./scripts/outage_demo.sh citus-worker-2 60 2000` |
+| Фонове читання з БД: повзунок, скільки читань виконується зараз, повторів ≤ 20 % | «Навантаження» → «Фонове читання з БД», `GET/PUT /api/reader` |
+| Логи: рівні ERROR / WARNING / INFO / DEBUG з файлу налаштувань | `config/logging.yaml`, `LOG_LEVEL=DEBUG docker compose up -d app`, `logs/app.log` |
 | Резервна копія та відновлення | `python -m tools.backup create`, `check`, `restore` |
 | Бонус: UPDATE/DELETE під навантаженням | «Генератор» → «Бонус» |
 | Бонус: воркер на іншому комп'ютері | `docker-compose.remote-worker.yml`, «Шардінг» → «Ребалансувати шарди» |
@@ -58,7 +60,11 @@ pytest
 ## API
 
 - `GET  /api/missions?body=&type=&status=&year_from=&year_to=&limit=&offset=` — фільтри (SQL)
-- `GET  /api/missions/{id}` — картка місії; `/api/missions/{id}/details` — разом з агентством і тілом (зв'язки ORM)
+- `GET  /api/missions/{id}` — картка місії; `/api/missions/{id}/details` — разом з агентством, тілом, екіпажем
+  і посиланнями на трансляцію / 3D-модель (зв'язки ORM)
+- `GET  /api/astronauts?q=` — пошук по біографіях астронавтів (Elasticsearch); без `q` — увесь довідник
+- `GET  /api/astronauts/{id}?limit=&offset=` — профіль астронавта і його місії (JOIN `mission_crew` ⋈ `missions`)
+- `GET/PUT /api/reader` — фонове читання з БД: швидкість, одночасних зараз, затримка, частка повторів
 - `POST /api/missions` — створити місію
 - `GET  /api/search?q=...` (+ ті самі фільтри) — пошук з підсвічуванням, `cache: HIT|MISS`, `took_ms`
 - `GET  /api/search/sync`, `POST /api/search/reindex` — скільки місій чекає доіндексації; повна перебудова індексу

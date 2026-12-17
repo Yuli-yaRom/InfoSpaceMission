@@ -12,6 +12,7 @@
                     доіндексації (docs/resilience.md)                  інакше — лише в пам'яті
   GENERATOR_RATE, GENERATOR_BUFFER -> початкова швидкість генератора і розмір буфера (рядків)
   LOG_CONFIG, LOG_LEVEL -> файл налаштувань логів (типово config/logging.yaml) і рівень модулів застосунку
+  READER_RATE -> початкова швидкість фонового читання з БД (читань/с, типово 0 — вимкнено)
 """
 import asyncio
 import logging
@@ -26,7 +27,8 @@ from fastapi.staticfiles import StaticFiles
 from adapters.inbound.rest_api import (
     AstronautRestController, BenchmarkRestController, DataAdminRestController, GeneratorControlRestController,
     MetricsRestController, MissionQueryRestController, MissionRestController,
-    MissionSearchRestController, ResilienceRestController, SearchSyncRestController, ShardingRestController,
+    MissionSearchRestController, ResilienceRestController, SearchSyncRestController, ShadowReadRestController,
+    ShardingRestController,
 )
 from adapters.outbound.benchmark_store import make_store
 from adapters.outbound.fake_generator import FakeGeneratorAdapter
@@ -48,8 +50,9 @@ from application.mission_services import (
 from application.resilience_service import ResilienceService
 from application.search_sync import SearchSync
 from application.seed_service import ensure_seed_missions
+from application.shadow_reader import ShadowReader
 from application.write_ledger import WriteLedger
-from domain.mission_dtos import GeneratorSettingsDTO
+from domain.mission_dtos import GeneratorSettingsDTO, ShadowReadSettingsDTO
 
 # Рівні й обробники логів задає config/logging.yaml (застосовується під час запуску, див. кінець файлу)
 log = logging.getLogger("app")
@@ -171,6 +174,14 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
     admin = DataAdminService(repo, search, search_cache, rec_cache, ledger, generator, sync)
 
     astronauts = AstronautService(astronaut_repo, astronaut_search)
+    reader_settings = ShadowReadSettingsDTO(reads_per_second=int(os.getenv("READER_RATE", "0")))
+    if database_url:
+        # Окремий процес ОС зі своїми з'єднаннями (до 15) і своїм ядром: фонове читання не гальмує
+        # запис і відповіді API (adapters/outbound/reader_process.py)
+        from adapters.outbound.reader_process import ShadowReaderProcess
+        reader = ShadowReaderProcess(database_url, reader_settings)
+    else:
+        reader = ShadowReader(repo, astronaut_repo, reader_settings)
 
     async def seed_if_empty() -> bool:
         """Реальні місії з екіпажами, яких ще немає в БД. False — БД зараз недоступна (напр. воркер)."""
@@ -209,7 +220,8 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
                 await asyncio.sleep(10)
 
         tasks = [asyncio.create_task(recorder.run()), asyncio.create_task(resilience.run()),
-                 asyncio.create_task(initial_count()), asyncio.create_task(sync.run())]
+                 asyncio.create_task(initial_count()), asyncio.create_task(sync.run()),
+                 asyncio.create_task(reader.run())]
         if run_generator:
             tasks.append(asyncio.create_task(generator.run()))
         yield
@@ -231,12 +243,14 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
     app.include_router(MissionRestController(commands).router)
     app.include_router(GeneratorControlRestController(generator, locked=benchmarks.is_running).router)
     app.include_router(MetricsRestController(recorder).router)
+    app.include_router(ShadowReadRestController(reader).router)
     app.include_router(BenchmarkRestController(benchmarks).router)
     app.include_router(DataAdminRestController(admin).router)
     app.include_router(ResilienceRestController(resilience).router)
     app.state.generator, app.state.recorder, app.state.ledger = generator, recorder, ledger
     app.state.resilience, app.state.benchmarks, app.state.shards = resilience, benchmarks, shards
     app.state.topology = topology
+    app.state.reader = reader
     # Статика останньою, щоб не перекривала /api
     app.mount("/", StaticFiles(directory=Path(__file__).parent / "static", html=True), name="static")
     return app

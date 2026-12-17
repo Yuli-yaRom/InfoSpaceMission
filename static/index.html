@@ -344,6 +344,31 @@
     </div>
 
     <div class="card">
+      <h3 style="margin:0 0 8px">Фонове читання з БД</h3>
+      <form id="reader-form" class="row">
+        <fieldset>
+          <legend>Швидкість читання</legend>
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+            <input type="range" id="reader-speed" min="0" max="11" step="1" value="0" style="width:320px">
+            <b id="reader-speed-label" style="min-width:200px">Вимкнено</b>
+          </div>
+        </fieldset>
+        <fieldset>
+          <legend>Обмеження</legend>
+          <label>Одночасних читань, до <input name="max_in_flight" type="number" min="1" max="256" style="width:70px"></label>
+          <label>Повторів, % (≤ 20) <input name="repeat_pct" type="number" min="0" max="20" step="1" style="width:60px"></label>
+          <button class="btn secondary" type="submit">Застосувати</button>
+        </fieldset>
+      </form>
+      <p class="hint">Фоновий процес читає основну БД, поки генератор пише: місію за id (один шард), картку місії з
+        екіпажем і сторінку місій астронавта (JOIN на всіх шардах). id — випадкові з усієї таблиці; частина запитів
+        повторює недавні, але повторів не більше заданого відсотка. Якщо одночасних читань уже стільки, скільки
+        дозволено, нові пропускаються — читання не накопичуються, коли БД не встигає.</p>
+      <div class="kv" id="reader-kv"></div>
+      <div class="error" id="reader-error"></div>
+    </div>
+
+    <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
         <h3 style="margin:0">Швидкість запису в часі</h3>
         <div class="row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">

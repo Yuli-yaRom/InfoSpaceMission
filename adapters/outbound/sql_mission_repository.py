@@ -67,6 +67,7 @@ class SqlMissionRepository(MissionRepositoryPort):
         # Лише для PostgreSQL; на SQLite (тести) ті самі методи йдуть через SQLAlchemy Core
         self._pg_pool: Optional[asyncpg.Pool] = None
         self._is_citus: Optional[bool] = None
+        self._sample_pct = 0.001   # % сторінок для sample_ids; росте, якщо таблиця мала
 
     @property
     def engine(self) -> AsyncEngine:
@@ -333,6 +334,25 @@ class SqlMissionRepository(MissionRepositoryPort):
         async with self._session() as s:
             stmt = select(func.count()).select_from(MissionRow).where(MissionRow.created_at <= moment)
             return int((await s.execute(stmt)).scalar_one())
+
+
+    async def sample_ids(self, n: int) -> List[str]:
+        """TABLESAMPLE SYSTEM читає лише випадкові сторінки таблиці (Citus — у кожному шарді), а не всю
+        таблицю: ~1500 id з 190 млн рядків за ~0,1 с. Відсоток сторінок підлаштовується під розмір таблиці:
+        замало рядків — більше сторінок; LIMIT досягнуто — наступного разу менше (інакше LIMIT брав би
+        рядки з перших вибраних сторінок, і вибірка була б не випадковою)."""
+        if not self._is_pg:
+            async with self._session() as s:
+                return list((await s.scalars(select(MissionRow.id).order_by(func.random()).limit(n))).all())
+        async with self._session() as s:
+            while True:
+                ids = list((await s.scalars(text(
+                    "SELECT id FROM missions TABLESAMPLE SYSTEM (:p) LIMIT :n"), {"p": self._sample_pct, "n": n})).all())
+                if len(ids) >= n:
+                    self._sample_pct = max(1e-4, self._sample_pct / 2)
+                if len(ids) >= n // 4 or self._sample_pct >= 100:
+                    return ids
+                self._sample_pct = min(100.0, self._sample_pct * 10)   # таблиця менша, ніж думали
 
 
 class SqlAstronautRepository(AstronautRepositoryPort):

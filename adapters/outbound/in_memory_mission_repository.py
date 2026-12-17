@@ -2,6 +2,7 @@
 Реалізують ті самі порти, що й SqlMissionRepository / ElasticsearchMissionSearchAdapter /
 Redis-адаптери, тому вибір робиться лише в app.py."""
 import html
+import random
 import re
 from typing import AsyncIterator, Dict, List, Optional
 
@@ -109,6 +110,10 @@ class InMemoryMissionRepository(MissionRepositoryPort):
 
     async def count_created_before(self, moment) -> int:
         return len(self._items)
+
+    async def sample_ids(self, n: int) -> List[str]:
+        ids = list(self._items)
+        return random.sample(ids, min(n, len(ids)))
 
 
 def _highlight(text: str, words: List[str]) -> Optional[str]:

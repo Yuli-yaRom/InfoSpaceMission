@@ -6,7 +6,7 @@ from fastapi.responses import PlainTextResponse
 from application.mission_ports import (
     AstronautUseCase, BenchmarkUseCase, DataAdminUseCase, GeneratorControlPort, GetRecommendationsUseCase,
     MapReduceUseCase, MetricsUseCase, MissionCommandUseCase, MissionQueryUseCase,
-    MissionSearchUseCase, ResilienceUseCase, ShardingUseCase,
+    MissionSearchUseCase, ResilienceUseCase, ShadowReadUseCase, ShardingUseCase,
 )
 from application.search_sync import SearchSync
 from domain.dtos import RecommendationDTO
@@ -14,7 +14,8 @@ from domain.mission_dtos import (
     AstronautProfileDTO, AstronautSearchResultDTO, BenchmarkRunDTO, BenchmarkStartRequest, ClusterEventDTO, DeleteResultDTO, ExplainDTO,
     GeneratorSettingsPatch, GeneratorStatusDTO, MapReduceResultDTO, MetricSampleDTO,
     MissionCreateRequest, MissionDetailsDTO, MissionDTO, MissionFilter, MissionPageDTO, NodeHealthDTO,
-    RecentQueryDTO, ResilienceCheckDTO, ResilienceSnapshotDTO, SearchResultDTO,
+    RecentQueryDTO, ResilienceCheckDTO, ResilienceSnapshotDTO, SearchResultDTO, ShadowReadSettingsPatch,
+    ShadowReadStatusDTO,
     ShardDistributionDTO, StatsDTO, VacuumResultDTO, SearchSyncStatusDTO,
 )
 
@@ -203,6 +204,23 @@ class GeneratorControlRestController:
                                                         "Зупиніть замір, щоб їх змінити.")
         self._gen.update(patch)
         return self._gen.status()
+
+
+class ShadowReadRestController:
+    """Фонове читання з БД: GET /api/reader — скільки читань виконується зараз, швидкість, затримка, повтори;
+    PUT /api/reader {"reads_per_second": 200} — повзунок на вкладці «Навантаження»."""
+
+    def __init__(self, reader: ShadowReadUseCase):
+        self._r = reader
+        self.router = APIRouter(prefix="/api")
+        self.router.add_api_route("/reader", self.get_status, methods=["GET"], response_model=ShadowReadStatusDTO)
+        self.router.add_api_route("/reader", self.update, methods=["PUT"], response_model=ShadowReadStatusDTO)
+
+    async def get_status(self) -> ShadowReadStatusDTO:
+        return self._r.status()
+
+    async def update(self, patch: ShadowReadSettingsPatch) -> ShadowReadStatusDTO:
+        return self._r.update(patch)
 
 
 class MetricsRestController:

@@ -117,6 +117,63 @@
     catch (err) { $('gen-error').textContent = err.message; }
   });
 
+  // ---------------- Фонове читання ----------------
+  const READ_STOPS = [0, 10, 25, 50, 100, 250, 500, 1000, 2000, 5000, 10000, 20000];
+  const readerEl = $('reader-speed');
+  let readerDragging = false, readerTimer = null, readerFormDirty = false;
+  const readLabel = (i) => (READ_STOPS[i] === 0 ? 'Вимкнено' : READ_STOPS[i].toLocaleString('uk') + ' читань/с');
+  function readStop(rate) {
+    let best = 0;
+    for (let i = 0; i < READ_STOPS.length; i++) if (Math.abs(READ_STOPS[i] - rate) < Math.abs(READ_STOPS[best] - rate)) best = i;
+    return best;
+  }
+  function showReadSpeed(i) { readerEl.value = i; $('reader-speed-label').textContent = readLabel(i); }
+  const KIND_UA = { mission: 'місія за id', details: 'картка місії', astronaut: 'місії астронавта' };
+
+  function renderReader(st) {
+    const kv = $('reader-kv'); kv.replaceChildren();
+    const add = (v, label) => { const d = el('div'); d.append(el('b', {}, v), el('span', {}, label)); kv.appendChild(d); };
+    add(fmt(st.in_flight), 'виконується зараз');
+    add(st.reads_per_second.toLocaleString('uk'), 'читань/с (за 10 с)');
+    add(st.latency_avg_ms == null ? '–' : `${st.latency_avg_ms} / ${st.latency_p95_ms} мс`, 'затримка avg / p95');
+    add(`${st.repeat_pct.toLocaleString('uk')} %`, `повторів (≤ ${Math.round(st.settings.repeat_ratio * 100)} %)`);
+    add(fmt(st.completed), 'виконано всього');
+    add(`${fmt(st.errors)} / ${fmt(st.skipped)}`, 'помилок / пропущено');
+    for (const [k, n] of Object.entries(st.by_kind)) if (KIND_UA[k]) add(fmt(n), KIND_UA[k]);
+    $('reader-error').textContent = st.last_error ? 'Остання помилка: ' + st.last_error : '';
+  }
+  async function loadReader() {
+    try {
+      const st = await api('/api/reader');
+      if (!readerDragging) showReadSpeed(readStop(st.settings.reads_per_second));
+      if (!readerFormDirty) {
+        const f = $('reader-form');
+        f.max_in_flight.value = st.settings.max_in_flight;
+        f.repeat_pct.value = Math.round(st.settings.repeat_ratio * 100);
+      }
+      renderReader(st);
+    } catch (_) {}
+  }
+  async function applyReader(patch) {
+    try { renderReader(await api('/api/reader', json('PUT', patch))); $('reader-error').textContent = ''; }
+    catch (err) { $('reader-error').textContent = err.message; }
+  }
+  readerEl.addEventListener('pointerdown', () => { readerDragging = true; });
+  readerEl.addEventListener('input', () => {
+    showReadSpeed(Number(readerEl.value));
+    clearTimeout(readerTimer);
+    readerTimer = setTimeout(() => applyReader({ reads_per_second: READ_STOPS[Number(readerEl.value)] }), 150);
+  });
+  readerEl.addEventListener('change', () => { readerDragging = false; });
+  readerEl.addEventListener('blur', () => { readerDragging = false; });
+  $('reader-form').addEventListener('input', (e) => { if (e.target !== readerEl) readerFormDirty = true; });
+  $('reader-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    await applyReader({ max_in_flight: Number(f.max_in_flight.value), repeat_ratio: Number(f.repeat_pct.value) / 100 });
+    readerFormDirty = false;
+  });
+
   // ---------------- Графіки ----------------
   let samples = [], metricsBusy = false;
   async function loadMetrics() {
@@ -322,7 +379,7 @@
 
   // ---------------- Оновлення ----------------
   document.querySelector('#tabs button[data-tab="load"]').addEventListener('click', () => {
-    loadGenerator(); loadBench(); loadCurrent(); setTimeout(() => { loadMetrics(); drawBenchChart(); });
+    loadGenerator(); loadReader(); loadBench(); loadCurrent(); setTimeout(() => { loadMetrics(); drawBenchChart(); });
   });
-  setInterval(() => { if (tabActive()) { loadGenerator(); loadMetrics(); loadCurrent(); } }, 2000);
+  setInterval(() => { if (tabActive()) { loadGenerator(); loadReader(); loadMetrics(); loadCurrent(); } }, 2000);
 })();

@@ -170,6 +170,34 @@ class GeneratorStatusDTO(BaseModel):
     parked: Dict[str, int] = {}
 
 
+class ShadowReadSettingsDTO(BaseModel):
+    """Фонове («тіньове») читання з основної БД — навантаження на читання під час запису."""
+    reads_per_second: int = Field(default=0, ge=0, le=20_000)   # 0 — вимкнено
+    max_in_flight: int = Field(default=32, ge=1, le=256)        # більше одночасних читань — зайві пропускаються
+    repeat_ratio: float = Field(default=0.15, ge=0.0, le=0.2)   # частка навмисних повторів (вимога: ≤ 20 %)
+
+
+class ShadowReadSettingsPatch(BaseModel):
+    reads_per_second: Optional[int] = Field(default=None, ge=0, le=20_000)
+    max_in_flight: Optional[int] = Field(default=None, ge=1, le=256)
+    repeat_ratio: Optional[float] = Field(default=None, ge=0.0, le=0.2)
+
+
+class ShadowReadStatusDTO(BaseModel):
+    settings: ShadowReadSettingsDTO
+    in_flight: int                 # читань, що виконуються зараз
+    completed: int                 # усього виконано (з помилками)
+    errors: int
+    skipped: int                   # не запущено: уже max_in_flight одночасних (БД не встигає)
+    repeats: int                   # запитів, які вже виконувались раніше
+    repeat_pct: float              # repeats / completed, %
+    reads_per_second: float        # фактично за останні 10 с
+    latency_avg_ms: Optional[float] = None   # за останні 10 с
+    latency_p95_ms: Optional[float] = None
+    by_kind: Dict[str, int] = {}   # скільки читань кожного виду
+    last_error: Optional[str] = None
+
+
 class MetricSampleDTO(BaseModel):
     """Одна точка часового ряду (знімок кожні кілька секунд)."""
     t: float                      # секунди від старту застосунку
