@@ -419,7 +419,11 @@ class FakeGeneratorAdapter(GeneratorControlPort):
                 batch.unresolved = 0
 
     def _backoff(self, attempts: int) -> float:
-        return min(self._retry_max_s, 0.5 * 2 ** min(attempts - 1, 4))
+        """Пауза перед повтором: 0,5 → 1 → 2 → 4 → 5 с (не більше retry_max_s) з випадковою складовою
+        (jitter, 50–100 % паузи). Без неї записувачі й черги вузлів, що впали разом, повторювали б
+        запис синхронно й після повернення вузла били б у нього одночасно."""
+        base = min(self._retry_max_s, 0.5 * 2 ** min(attempts - 1, 4))
+        return base * random.uniform(0.5, 1.0)
 
     async def _write_batch(self, idx: int, batch: _Batch) -> None:
         groups = await self._split_by_node(idx, batch)
