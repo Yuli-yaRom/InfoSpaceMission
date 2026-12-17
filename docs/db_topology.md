@@ -40,6 +40,7 @@ flowchart LR
 | `db.missions.getShardDistribution()` | `GET /api/sharding/distribution` (view `citus_shards` + `run_command_on_shards`) |
 | `explain()`: `SINGLE_SHARD` vs `SHARD_MERGE` | `GET /api/sharding/explain`: `Task Count: 1` vs `Task Count: 3` |
 | orphan documents під час міграції chunks | осиротілі розміщення шардів під час `citus_move_shard_placement` |
+| вкладений масив `crew` у документі місії | таблиця `mission_crew`, колокована з `missions` (той самий шард), + reference table `astronauts` — див. docs/orm.md |
 
 ## 3. Ключ шардування: `id` (хеш)
 
@@ -56,9 +57,11 @@ flowchart LR
 диску, скільки займає таблиця). Краще зупинити застосунок, щоб генератор не чекав на блокування:
 ```bash
 docker compose stop app
-docker compose exec citus-coordinator psql -U space -c "SELECT alter_distributed_table('missions', shard_count := 3)"
+docker compose exec citus-coordinator psql -U space -c "SELECT alter_distributed_table('missions', shard_count := 3, cascade_to_colocated := true)"
 docker compose start app
 ```
+`cascade_to_colocated` перерозподіляє разом із `missions` колоковану таблицю екіпажів `mission_crew`, щоб екіпаж
+лишився в тому самому шарді, що й місія.
 Інший шлях — почати з порожніх томів (`docker compose down -v`), тоді застосунок одразу створить 3 шарди.
 
 **Чому `id`:**

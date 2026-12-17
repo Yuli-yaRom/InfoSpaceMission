@@ -22,11 +22,12 @@ from collections import deque
 from contextlib import asynccontextmanager
 from typing import Callable, Deque, Dict, List, Optional, Tuple
 
+from adapters.outbound.reference_data import ASTRONAUTS
 from application.mission_ports import BufferJournalPort, GeneratorControlPort
 from application.mission_services import MissionCommandService
 from application.write_ledger import now_iso
 from domain.mission_dtos import (
-    GeneratorSettingsDTO, GeneratorSettingsPatch, GeneratorStatusDTO, MissionDTO, MissionFilter,
+    CrewAssignmentDTO, GeneratorSettingsDTO, GeneratorSettingsPatch, GeneratorStatusDTO, MissionDTO, MissionFilter,
 )
 
 log = logging.getLogger(__name__)
@@ -62,6 +63,9 @@ _KINDS = {"ROVER": "rover", "ORBITER": "orbiter", "LANDER": "lander", "CREWED": 
 _TYPES = ["ROVER", "ORBITER", "LANDER", "CREWED", "PROBE"]
 _BODIES = ["mars", "moon", "venus"]
 _STATUSES = ["ACTIVE", "COMPLETED", "FAILED", "PLANNED"]
+# Екіпаж пілотованих місій: 1–4 астронавти з довідника; перший — командир
+_ASTRONAUT_IDS = [a.id for a in ASTRONAUTS]
+_CREW_ROLES = ["пілот", "бортінженер", "фахівець місії"]
 _AGENCIES = ["NASA", "ESA", "ISRO"]
 
 EventSink = Callable[[str, str], None]  # (level, message)
@@ -484,6 +488,12 @@ class FakeGeneratorAdapter(GeneratorControlPort):
         return text.format(kind=_KINDS.get(kind, "spacecraft"), body=body.capitalize(),
                            thing=random.choice(_THINGS))
 
+    @staticmethod
+    def _random_crew() -> List[CrewAssignmentDTO]:
+        ids = random.sample(_ASTRONAUT_IDS, random.randint(1, 4))
+        return [CrewAssignmentDTO.model_construct(astronaut_id=a, role="командир" if i == 0 else random.choice(_CREW_ROLES))
+                for i, a in enumerate(ids)]
+
     @classmethod
     def _random_rows(cls, n: int) -> List[MissionDTO]:
         out = []
@@ -496,5 +506,5 @@ class FakeGeneratorAdapter(GeneratorControlPort):
                 id=str(uuid.uuid4()), name=f"Gen-{random.randint(1, 10**6)}", type=typ,
                 status=random.choice(_STATUSES), agency_id=random.choice(_AGENCIES),
                 celestial_body_id=body, launch_year=random.randint(1960, 2030), description="",
-                report=cls._random_report(typ, body)))
+                report=cls._random_report(typ, body), crew=cls._random_crew() if typ == "CREWED" else []))
         return out

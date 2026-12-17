@@ -24,18 +24,19 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from adapters.inbound.rest_api import (
-    BenchmarkRestController, DataAdminRestController, GeneratorControlRestController,
+    AstronautRestController, BenchmarkRestController, DataAdminRestController, GeneratorControlRestController,
     MetricsRestController, MissionQueryRestController, MissionRestController,
     MissionSearchRestController, ResilienceRestController, SearchSyncRestController, ShardingRestController,
 )
 from adapters.outbound.benchmark_store import make_store
 from adapters.outbound.fake_generator import FakeGeneratorAdapter
 from adapters.outbound.in_memory_mission_repository import (
-    InMemoryMissionRepository, InMemoryMissionSearch, InMemoryRecentQueries,
-    InMemoryRecommendationCache, InMemorySearchCache,
+    InMemoryAstronautRepository, InMemoryAstronautSearch, InMemoryMissionRepository, InMemoryMissionSearch,
+    InMemoryRecentQueries, InMemoryRecommendationCache, InMemorySearchCache,
 )
-from adapters.outbound.seed_data import seed_requests
+from adapters.outbound.seed_data import seed_missions
 from adapters.outbound.state_files import FileBufferJournal, FileSearchBacklog, InMemorySearchBacklog
+from application.astronaut_service import AstronautService
 from application.benchmark_service import BenchmarkService
 from application.data_admin_service import DataAdminService
 from application.load_metrics import MetricsRecorder
@@ -46,6 +47,7 @@ from application.mission_services import (
 )
 from application.resilience_service import ResilienceService
 from application.search_sync import SearchSync
+from application.seed_service import ensure_seed_missions
 from application.write_ledger import WriteLedger
 from domain.mission_dtos import GeneratorSettingsDTO
 
@@ -85,12 +87,14 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
 
     # ---- Основне сховище (+ шардінг) ----
     if database_url:
-        from adapters.outbound.sql_mission_repository import SqlMissionRepository
+        from adapters.outbound.sql_mission_repository import SqlAstronautRepository, SqlMissionRepository
         repo = SqlMissionRepository(database_url)
+        astronaut_repo = SqlAstronautRepository(repo.engine)
         startup.append(lambda: _retry("SQL", repo.init_schema))
         shutdown.append(repo.close)
     else:
         repo = InMemoryMissionRepository()
+        astronaut_repo = InMemoryAstronautRepository(repo)
 
     topology = "у пам'яті (імітація 3 вузлів)"
     if database_url and (citus_workers or single_node):
@@ -114,8 +118,11 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
 
     # ---- Пошук ----
     if es_url:
-        from adapters.outbound.elasticsearch_adapter import ElasticsearchMissionSearchAdapter
+        from adapters.outbound.elasticsearch_adapter import (
+            ElasticsearchAstronautSearchAdapter, ElasticsearchMissionSearchAdapter,
+        )
         search = ElasticsearchMissionSearchAdapter(es_url)
+        astronaut_search = ElasticsearchAstronautSearchAdapter(search.client)
 
         async def init_search() -> None:
             try:
@@ -128,6 +135,7 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
         shutdown.append(search.close)
     else:
         search = InMemoryMissionSearch()
+        astronaut_search = InMemoryAstronautSearch()
 
     # ---- Кеш ----
     if redis_url:
@@ -160,16 +168,22 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
     benchmarks = BenchmarkService(generator, recorder, ledger, make_store(benchmark_file), health, topology)
     admin = DataAdminService(repo, search, search_cache, rec_cache, ledger, generator, sync)
 
+    astronauts = AstronautService(astronaut_repo, astronaut_search)
+
     async def seed_if_empty() -> bool:
-        """False — БД зараз не може порахувати рядки (напр. недоступний воркер)."""
+        """Реальні місії з екіпажами, яких ще немає в БД. False — БД зараз недоступна (напр. воркер)."""
         try:
-            if await repo.count() == 0:
-                await commands.create_missions(seed_requests())
+            seeds = seed_missions()
+            if await ensure_seed_missions(repo, commands, seeds) == len(seeds):
                 sync.check_empty = False   # щойно проіндексовано; Elasticsearch покаже це за ~1 с
-            return True
         except Exception as e:  # noqa: BLE001
             log.warning("Дані поки недоступні (%s) — застосунок працює, спробуємо ще раз", type(e).__name__)
             return False
+        try:
+            await astronauts.sync_index()
+        except Exception as e:  # noqa: BLE001 — без індексу біографій працює все, крім пошуку астронавтів
+            log.warning("Біографії астронавтів не проіндексовано (%s)", type(e).__name__)
+        return True
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -211,6 +225,7 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
         app.include_router(ShardingRestController(ShardingService(shards), MapReduceService(shards)).router)
     app.include_router(SearchSyncRestController(sync).router)
     app.include_router(MissionQueryRestController(MissionQueryService(repo)).router)
+    app.include_router(AstronautRestController(astronauts).router)
     app.include_router(MissionRestController(commands).router)
     app.include_router(GeneratorControlRestController(generator, locked=benchmarks.is_running).router)
     app.include_router(MetricsRestController(recorder).router)

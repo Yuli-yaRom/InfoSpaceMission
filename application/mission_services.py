@@ -9,6 +9,7 @@ from application.mission_ports import (
     MissionRepositoryPort, MissionSearchPort, MissionSearchUseCase,
     RecentQueriesPort, RecommendationCachePort, SearchCachePort,
 )
+from application.links import mission_links
 from application.search_normalization import active_filters, cache_key, normalize_query
 from application.search_sync import SearchSync
 from application.write_ledger import WriteLedger
@@ -36,7 +37,10 @@ class MissionQueryService(MissionQueryUseCase):
         return await self._repo.find_by_id(mission_id)
 
     async def get_details(self, mission_id: str) -> Optional[MissionDetailsDTO]:
-        return await self._repo.find_details(mission_id)
+        details = await self._repo.find_details(mission_id)
+        if details is not None:
+            details.links = mission_links(details)
+        return details
 
     async def get_stats(self) -> StatsDTO:
         return StatsDTO(total_documents=await self._repo.count())

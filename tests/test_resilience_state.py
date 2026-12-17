@@ -255,7 +255,7 @@ def test_empty_index_is_filled_on_start(tmp_path):
 # ---------- Резервні копії ----------
 def _rows(n):
     start = datetime(2026, 1, 1, 12, 0, 0, 123456, tzinfo=timezone.utc)
-    return [dict(_m(f"Місія {i}").model_dump(), id=f"id-{i:04d}", created_at=start + timedelta(seconds=i))
+    return [dict(_m(f"Місія {i}").model_dump(exclude={"crew"}), id=f"id-{i:04d}", created_at=start + timedelta(seconds=i))
             for i in range(n)]
 
 
@@ -385,7 +385,7 @@ def test_api_sync_endpoints_and_start_with_spool(tmp_path):
     with TestClient(create_app(run_generator=False, spool_dir=str(tmp_path))) as c:
         assert c.get("/api/search/sync").json()["pending"] == 0
         assert c.post("/api/search/reindex").json()["full"] is True
-        assert c.get("/api/missions").json()["total"] == 11
+        assert c.get("/api/missions").json()["total"] == 17
 
 
 def test_app_starts_when_rows_cannot_be_counted(monkeypatch):

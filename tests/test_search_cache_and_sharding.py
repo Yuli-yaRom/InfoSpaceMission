@@ -207,8 +207,8 @@ def test_id_distribution_is_even_across_nodes():
 def test_distribution_endpoint(client):
     d = client.get("/api/sharding/distribution").json()
     assert d["distribution_column"] == "id" and len(d["shards"]) == 3
-    assert len(d["nodes"]) == 3 and d["total_rows"] == 11
-    assert sum(n["rows"] for n in d["nodes"]) == 11
+    assert len(d["nodes"]) == 3 and d["total_rows"] == 17
+    assert sum(n["rows"] for n in d["nodes"]) == 17
 
 
 def test_explain_endpoint(client):
@@ -228,8 +228,8 @@ def test_mapreduce_decades_matches_direct_aggregation(client):
                                            "launch_year": 1960 + i * 2})
     res = client.get("/api/mapreduce/decades").json()
     assert res["match"] is True and len(res["per_node"]) == 3
-    assert sum(n["rows"] for n in res["per_node"]) == 41
-    assert sum(d["missions"] for d in res["result"]) == 41
+    assert sum(n["rows"] for n in res["per_node"]) == 47
+    assert sum(d["missions"] for d in res["result"]) == 47
     sixties = next(d for d in res["result"] if d["decade"] == 1960)
     assert sixties["success_rate"] == round(sixties["completed"] / (sixties["completed"] + sixties["failed"]), 4)
     assert all(n["map_ms"] >= 0 for n in res["per_node"]) and res["reduce_ms"] >= 0

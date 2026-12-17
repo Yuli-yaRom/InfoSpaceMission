@@ -6,6 +6,12 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 
+class CrewAssignmentDTO(BaseModel):
+    """Участь астронавта в місії: (Астронавт)-[:БРАВ_УЧАСТЬ_У {роль}]->(Місія)."""
+    astronaut_id: str
+    role: str = "член екіпажу"   # командир, пілот командного модуля…
+
+
 class MissionCreateRequest(BaseModel):
     name: str = Field(min_length=1)
     type: str  # напр. ROVER, ORBITER, CREWED
@@ -15,6 +21,9 @@ class MissionCreateRequest(BaseModel):
     launch_year: int = Field(ge=1950, le=2100)
     description: str = ""
     report: str = ""  # англомовний звіт місії -> Elasticsearch (analyzer: english)
+    # Екіпаж (таблиця mission_crew). Пишеться разом із місією в одній транзакції; при читанні
+    # заповнюється з БД або з пошукового індексу. Порожній — екіпажу немає (автоматичні апарати)
+    crew: List[CrewAssignmentDTO] = Field(default_factory=list)
 
 
 class MissionDTO(MissionCreateRequest):
@@ -33,10 +42,59 @@ class CelestialBodyDTO(BaseModel):
     kind: str      # планета, супутник…
 
 
+class LinkDTO(BaseModel):
+    kind: str      # broadcast | model3d | profile
+    label: str
+    url: str
+
+
+class AstronautDTO(BaseModel):
+    id: str
+    name: str             # українською, для UI
+    name_en: str          # для пошуку й посилань
+    country: str
+    agency_id: str
+    birth_year: Optional[int] = None
+    bio: str = ""         # англійською -> Elasticsearch (analyzer: english)
+    links: List[LinkDTO] = []
+
+
+class CrewMemberDTO(BaseModel):
+    astronaut: AstronautDTO
+    role: str
+
+
 class MissionDetailsDTO(MissionDTO):
-    """Місія разом із записами довідників (None — у довіднику такого id немає)."""
+    """Місія разом із записами довідників (None — у довіднику такого id немає), екіпажем і посиланнями."""
     agency: Optional[AgencyDTO] = None
     celestial_body: Optional[CelestialBodyDTO] = None
+    crew_members: List[CrewMemberDTO] = []
+    links: List[LinkDTO] = []
+
+
+class AstronautMissionDTO(BaseModel):
+    mission: MissionDTO
+    role: str
+
+
+class AstronautMissionsPageDTO(BaseModel):
+    total: int
+    items: List[AstronautMissionDTO]
+
+
+class AstronautProfileDTO(AstronautDTO):
+    """Профіль: біографія + місії астронавта (сторінка, від найранішої)."""
+    missions: AstronautMissionsPageDTO
+
+
+class AstronautHitDTO(BaseModel):
+    astronaut: AstronautDTO
+    highlights: Dict[str, List[str]] = {}
+
+
+class AstronautSearchResultDTO(BaseModel):
+    total: int
+    items: List[AstronautHitDTO]
 
 
 class MissionFilter(BaseModel):

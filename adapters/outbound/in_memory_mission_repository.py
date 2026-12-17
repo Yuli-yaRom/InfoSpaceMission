@@ -5,14 +5,15 @@ import html
 import re
 from typing import AsyncIterator, Dict, List, Optional
 
-from adapters.outbound.reference_data import AGENCIES, BODIES
+from adapters.outbound.reference_data import AGENCIES, ASTRONAUTS, BODIES
 from application.mission_ports import (
-    MissionRepositoryPort, MissionSearchPort, RecentQueriesPort, RecommendationCachePort,
+    AstronautRepositoryPort, AstronautSearchPort, MissionRepositoryPort, MissionSearchPort, RecentQueriesPort, RecommendationCachePort,
     SearchCachePort,
 )
 from domain.dtos import RecommendationDTO
 from domain.mission_dtos import (
-    MissionDetailsDTO, MissionDTO, MissionFilter, RecentQueryDTO, SearchHitDTO, SearchPageDTO,
+    AstronautDTO, AstronautHitDTO, AstronautMissionDTO, AstronautMissionsPageDTO, AstronautSearchResultDTO,
+    CrewMemberDTO, MissionDetailsDTO, MissionDTO, MissionFilter, RecentQueryDTO, SearchHitDTO, SearchPageDTO,
 )
 
 
@@ -45,8 +46,11 @@ class InMemoryMissionRepository(MissionRepositoryPort):
         m = self._items.get(mission_id)
         if m is None:
             return None
+        astronauts = {a.id: a for a in ASTRONAUTS}
         return MissionDetailsDTO(**m.model_dump(), agency=next((a for a in AGENCIES if a.id == m.agency_id), None),
-                                 celestial_body=next((b for b in BODIES if b.id == m.celestial_body_id), None))
+                                 celestial_body=next((b for b in BODIES if b.id == m.celestial_body_id), None),
+                                 crew_members=[CrewMemberDTO(astronaut=astronauts[c.astronaut_id], role=c.role)
+                                               for c in m.crew if c.astronaut_id in astronauts])
 
     async def find_by_ids(self, ids: List[str]) -> List[MissionDTO]:
         return [self._items[i] for i in ids if i in self._items]
@@ -218,3 +222,40 @@ class InMemoryRecentQueries(RecentQueriesPort):
 
     async def list(self, limit: int = 20) -> List[RecentQueryDTO]:
         return self._items[:limit]
+
+
+class InMemoryAstronautRepository(AstronautRepositoryPort):
+    """Довідник — reference_data.ASTRONAUTS, екіпажі — поле crew місій у InMemoryMissionRepository."""
+
+    def __init__(self, missions: InMemoryMissionRepository):
+        self._missions = missions
+
+    async def list_all(self) -> List[AstronautDTO]:
+        return sorted(ASTRONAUTS, key=lambda a: a.name)
+
+    async def get(self, astronaut_id: str) -> Optional[AstronautDTO]:
+        return next((a for a in ASTRONAUTS if a.id == astronaut_id), None)
+
+    async def missions_of(self, astronaut_id: str, limit: int, offset: int) -> AstronautMissionsPageDTO:
+        found = sorted(((m, c.role) for m in self._missions.all() for c in m.crew if c.astronaut_id == astronaut_id),
+                       key=lambda mr: (mr[0].launch_year, mr[0].id))
+        return AstronautMissionsPageDTO(total=len(found), items=[
+            AstronautMissionDTO(mission=m, role=role) for m, role in found[offset:offset + limit]])
+
+
+class InMemoryAstronautSearch(AstronautSearchPort):
+    """Спрощена заміна Elasticsearch: усі слова запиту — підрядки імені чи біографії."""
+
+    def __init__(self):
+        self._items: Dict[str, AstronautDTO] = {}
+
+    async def index_many(self, astronauts: List[AstronautDTO]) -> None:
+        self._items.update({a.id: a for a in astronauts})
+
+    async def search(self, text: str, limit: int) -> AstronautSearchResultDTO:
+        words = text.lower().split()
+        found = [a for a in self._items.values()
+                 if all(w in f"{a.name} {a.name_en} {a.bio}".lower() for w in words)]
+        return AstronautSearchResultDTO(total=len(found), items=[
+            AstronautHitDTO(astronaut=a, highlights={"bio": [h]} if (h := _highlight(a.bio, words)) else {})
+            for a in found[:limit]])

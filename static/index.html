@@ -61,6 +61,9 @@
   #recent-list { list-style:none; margin:0; padding:0; } #recent-list li { padding:6px 0; border-bottom:1px solid var(--line); cursor:pointer; font-size:13px; }
   #recent-list li:hover { color:var(--accent); } .recent-q { display:flex; justify-content:space-between; gap:6px; }
   .recent-sub { color:var(--muted); font-size:11px; }
+  .links { display:flex; gap:8px; flex-wrap:wrap; margin:0; padding:0; list-style:none; }
+  .links a { color:var(--accent); font-size:13px; }
+  .crew-list { margin:0; padding-left:18px; } .crew-list a { color:var(--accent); cursor:pointer; }
   /* ---- Шардінг / Map-Reduce (п. 13–14) ---- */
   .bar-row { display:grid; grid-template-columns:minmax(90px,150px) 1fr minmax(70px,max-content); gap:8px; align-items:center; font-size:13px; margin:4px 0; }
   .bar { height:14px; background:var(--accent); border-radius:3px; min-width:2px; }
@@ -127,6 +130,7 @@
 <nav id="tabs">
   <button data-tab="missions" class="active">Місії</button>
   <button data-tab="search">Пошук</button>
+  <button data-tab="astronauts">Астронавти</button>
   <button data-tab="sharding">Шардінг / Map-Reduce</button>
   <button data-tab="load">Навантаження</button>
   <button data-tab="resilience">Відмовостійкість</button>
@@ -170,6 +174,12 @@
         <button class="btn secondary" id="detail-delete">Видалити місію</button>
       </div>
       <dl id="detail-body"></dl>
+      <div id="detail-crew-box" hidden>
+        <h4 style="margin:14px 0 6px">Екіпаж</h4>
+        <ul class="crew-list" id="detail-crew"></ul>
+      </div>
+      <h4 style="margin:14px 0 6px">Посилання</h4>
+      <ul class="links" id="detail-links"></ul>
       <h4 style="margin:14px 0 6px">Схожі місії</h4>
       <ul id="detail-recs" style="margin:0;padding-left:18px"></ul>
     </div>
@@ -226,6 +236,35 @@
       <div class="card">
         <h3 style="margin:0 0 8px;font-size:15px">Останні запити</h3>
         <ul id="recent-list"></ul>
+      </div>
+    </div>
+  </section>
+
+  <section class="page" id="tab-astronauts">
+    <div class="card">
+      <form id="astro-form" class="row">
+        <label style="flex:1 1 260px">Пошук по біографіях <input name="q" placeholder="first woman in space, walked on the Moon" autocomplete="off"></label>
+        <button class="btn" type="submit">Шукати</button>
+        <button class="btn secondary" type="reset" id="astro-reset">Усі астронавти</button>
+      </form>
+    </div>
+    <div class="search-layout">
+      <div class="card">
+        <div class="search-meta" id="astro-meta"></div>
+        <div id="astro-results"></div>
+      </div>
+      <div class="card" id="astro-profile" hidden>
+        <h3 style="margin:0" id="astro-name"></h3>
+        <div class="hit-sub" id="astro-sub"></div>
+        <p class="snippet" id="astro-bio"></p>
+        <ul class="links" id="astro-links"></ul>
+        <h4 style="margin:14px 0 6px">Місії (<span id="astro-total"></span>)</h4>
+        <ul class="crew-list" id="astro-missions"></ul>
+        <div class="pager">
+          <button class="btn secondary" id="a-prev">←</button>
+          <span id="a-page-info"></span>
+          <button class="btn secondary" id="a-next">→</button>
+        </div>
       </div>
     </div>
   </section>
@@ -504,6 +543,16 @@ async function showDetail(id) {
     const dd = document.createElement('dd'); dd.textContent = m[k] || '–';
     dl.append(dt, dd);
   }
+  // Екіпаж (mission_crew) → профіль астронавта
+  const crew = $('detail-crew'); crew.replaceChildren();
+  for (const c of m.crew_members || []) {
+    const li = el('li'), a = el('a', { href: '#' }, c.astronaut.name);
+    a.addEventListener('click', (e) => { e.preventDefault(); openAstronaut(c.astronaut.id); });
+    li.append(a, el('span', { style: 'color:var(--muted)' }, ' — ' + c.role));
+    crew.appendChild(li);
+  }
+  $('detail-crew-box').hidden = !(m.crew_members || []).length;
+  renderLinks($('detail-links'), m.links || []);
   $('detail').hidden = false;
   $('detail-delete').onclick = async () => {
     const res = await fetch('/api/missions/' + encodeURIComponent(id), { method: 'DELETE' });
@@ -650,6 +699,89 @@ $('search-form').addEventListener('submit', (e) => {
 });
 $('s-prev').addEventListener('click', () => { sOffset = Math.max(0, sOffset - S_PAGE); runSearch(); });
 $('s-next').addEventListener('click', () => { sOffset += S_PAGE; runSearch(); });
+
+// ================= Астронавти =================
+function renderLinks(ul, links) {
+  ul.replaceChildren();
+  for (const l of links) {
+    const li = el('li'), a = el('a', { href: l.url, target: '_blank', rel: 'noopener' }, l.label);
+    li.appendChild(a); ul.appendChild(li);
+  }
+}
+
+let astroId = null, aOffset = 0;
+const A_PAGE = 10;
+
+async function searchAstronauts(q) {
+  const meta = $('astro-meta'), box = $('astro-results');
+  try {
+    const res = await fetch('/api/astronauts?' + new URLSearchParams(q ? { q } : {}));
+    if (!res.ok) throw new Error((await res.json()).detail || res.status);
+    const data = await res.json();
+    meta.textContent = q ? `Знайдено ${data.total} (Elasticsearch, аналізатор english)` : `Усі астронавти: ${data.total}`;
+    box.replaceChildren();
+    if (!data.items.length) box.appendChild(el('div', { class: 'placeholder' }, 'Нічого не знайдено'));
+    for (const h of data.items) {
+      const p = h.astronaut, card = el('div', { class: 'hit-card' }), title = el('h4');
+      const a = el('a', { href: '#' }, p.name);
+      a.addEventListener('click', (e) => { e.preventDefault(); loadAstronaut(p.id, 0); });
+      title.appendChild(a);
+      card.append(title, el('div', { class: 'hit-sub' }, `${p.name_en} · ${p.country} · ${p.agency_id}${p.birth_year ? ' · ' + p.birth_year + ' р. н.' : ''}`));
+      // фрагменти з ES уже HTML-екрановані (encoder: html)
+      if (h.highlights.bio) for (const f of h.highlights.bio) { const s = el('p', { class: 'snippet' }); s.innerHTML = '… ' + f + ' …'; card.appendChild(s); }
+      else card.appendChild(el('p', { class: 'snippet' }, p.bio.slice(0, 160) + (p.bio.length > 160 ? '…' : '')));
+      box.appendChild(card);
+    }
+  } catch (e) {
+    meta.textContent = 'Помилка: ' + e.message;
+  }
+}
+
+async function loadAstronaut(id, offset) {
+  astroId = id; aOffset = offset;
+  const box = $('astro-profile');
+  try {
+    const res = await fetch(`/api/astronauts/${encodeURIComponent(id)}?limit=${A_PAGE}&offset=${offset}`);
+    if (!res.ok) throw new Error((await res.json()).detail || res.status);
+    const p = await res.json();
+    $('astro-name').textContent = p.name;
+    $('astro-sub').textContent = `${p.name_en} · ${p.country} · ${p.agency_id}${p.birth_year ? ' · ' + p.birth_year + ' р. н.' : ''}`;
+    $('astro-bio').textContent = p.bio;
+    renderLinks($('astro-links'), p.links);
+    const total = p.missions.total;
+    $('astro-total').textContent = total.toLocaleString('uk');
+    const ul = $('astro-missions'); ul.replaceChildren();
+    for (const it of p.missions.items) {
+      const m = it.mission, li = el('li'), a = el('a', { href: '#' }, m.name);
+      a.addEventListener('click', (e) => { e.preventDefault(); openMission(m.id); });
+      li.append(a, el('span', { style: 'color:var(--muted)' }, ` — ${it.role} · ${m.launch_year} · ${m.celestial_body_id} · ${m.status}`));
+      ul.appendChild(li);
+    }
+    $('a-page-info').textContent = `${total ? offset + 1 : 0}–${Math.min(offset + A_PAGE, total)} з ${total.toLocaleString('uk')}`;
+    $('a-prev').disabled = offset === 0;
+    $('a-next').disabled = offset + A_PAGE >= total;
+  } catch (e) {
+    $('astro-name').textContent = 'Профіль недоступний';
+    $('astro-sub').textContent = e.message;
+    $('astro-bio').textContent = ''; $('astro-missions').replaceChildren(); $('astro-links').replaceChildren();
+  }
+  box.hidden = false;
+}
+
+// Перехід з картки місії до профілю члена екіпажу
+function openAstronaut(id) {
+  document.querySelector('#tabs button[data-tab="astronauts"]').click();
+  loadAstronaut(id, 0);
+}
+
+$('astro-form').addEventListener('submit', (e) => { e.preventDefault(); searchAstronauts(e.target.q.value.trim()); });
+$('astro-reset').addEventListener('click', () => setTimeout(() => searchAstronauts('')));
+$('a-prev').addEventListener('click', () => loadAstronaut(astroId, Math.max(0, aOffset - A_PAGE)));
+$('a-next').addEventListener('click', () => loadAstronaut(astroId, aOffset + A_PAGE));
+let astroLoaded = false;
+document.querySelector('#tabs button[data-tab="astronauts"]').addEventListener('click', () => {
+  if (!astroLoaded) { astroLoaded = true; searchAstronauts(''); }
+});
 
 // Перехід з результату пошуку до картки місії на вкладці «Місії»
 function openMission(id) {

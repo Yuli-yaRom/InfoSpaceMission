@@ -294,7 +294,7 @@ def test_rest_resilience_and_metrics(client):
     chk = client.post("/api/resilience/check").json()
     assert chk["ok"] and chk["lost_rows"] == 0
     assert client.get("/api/cluster/events").json()[0]["message"].startswith("Перевірка")
-    assert client.post("/api/stats/recount").json()["total_documents"] == 11
+    assert client.post("/api/stats/recount").json()["total_documents"] == 17
     assert client.get("/api/metrics").status_code == 200
     assert client.get("/api/metrics.csv").text.startswith("t,at,insert_rate")
     assert client.get("/api/benchmarks").json() == []

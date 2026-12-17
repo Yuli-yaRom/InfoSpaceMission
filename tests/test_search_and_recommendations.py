@@ -31,7 +31,7 @@ def test_search_by_text(client):
 
 def test_search_with_filter(client):
     data = client.get("/api/search", params={"q": "Місяць", "type": "CREWED"}).json()
-    assert {h["mission"]["name"] for h in data["items"]} == {"Apollo 11", "Artemis III"}
+    assert {h["mission"]["name"] for h in data["items"]} == {"Apollo 11", "Apollo 17", "Artemis III"}
 
 
 def test_created_mission_is_searchable(client):
