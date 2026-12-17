@@ -293,3 +293,12 @@ def test_clear_deletes_concrete_index_behind_alias():
 
     asyncio.run(ElasticsearchMissionSearchAdapter(client=ES()).clear())
     assert calls[0] == "missions-v3" and calls[1][0] == "create"
+
+
+def test_text_search_terminates_early_but_listing_by_year_does_not():
+    es = _FakeES()
+    adapter = ElasticsearchMissionSearchAdapter(client=es)
+    asyncio.run(adapter.search("mars rover", MissionFilter()))
+    assert es.last["terminate_after"] == adapter.TOTAL_HITS_CAP
+    asyncio.run(adapter.search("", MissionFilter()))
+    assert "terminate_after" not in es.last       # сортування за роком мусить бачити всі документи

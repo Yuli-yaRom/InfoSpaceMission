@@ -128,6 +128,11 @@ class ElasticsearchMissionSearchAdapter(MissionSearchPort):
             query={"bool": {"must": must, "filter": self._filters(flt)}})
         if has_text:
             kwargs["highlight"] = _HIGHLIGHT
+            # Рання зупинка: кожен шард перестає перебирати збіги, набравши TOTAL_HITS_CAP, і бере найкращі
+            # з них. Запит зі словами, що є в мільйонах документів, — 30 мс замість 350 (і в 10 разів менше
+            # CPU, а саме CPU обмежувало пошук під навантаженням). Для таких запитів топ обирається з перших
+            # ~60 000 збігів, а не з усіх; кількість і так «понад 10 000». Вибіркові запити — повні й точні
+            kwargs["terminate_after"] = self.TOTAL_HITS_CAP
         else:
             kwargs["sort"] = [{"launch_year": flt.order}]
         res = await self._es.search(**kwargs)
