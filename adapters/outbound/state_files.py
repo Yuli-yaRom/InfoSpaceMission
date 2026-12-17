@@ -3,11 +3,15 @@
 Файли скидаються в ОС після кожного запису (flush), але без fsync: дані переживають падіння процесу
 й контейнера; при раптовому вимкненні живлення останні секунди можуть загубитися.
 """
+import hashlib
 import logging
+import os
+import re
+import time
 from pathlib import Path
 from typing import List, Tuple
 
-from application.mission_ports import BufferJournalPort, SearchBacklogPort
+from application.mission_ports import BufferJournalPort, OverflowSpillPort, SearchBacklogPort
 from domain.mission_dtos import MissionDTO
 
 log = logging.getLogger(__name__)
@@ -50,6 +54,62 @@ class FileBufferJournal(BufferJournalPort):
             else:
                 path.unlink()
         return out
+
+
+class FileOverflowSpill(OverflowSpillPort):
+    """Черги вузлів, вивантажені з пам'яті на диск: <тека>/<вузол>/<ключ>.jsonl.
+
+    Після вивантаження файл — ЄДИНА копія цих рядків (копії пачок у буфері видаляються), тож він пишеться
+    у тимчасовий файл, скидається на диск (fsync) і лише тоді атомарно перейменовується: файл або є
+    повністю, або його немає."""
+
+    def __init__(self, directory: str):
+        self._dir = Path(directory)
+        self._dir.mkdir(parents=True, exist_ok=True)
+
+    def _node_dir(self, node: str) -> Path:
+        # Ім'я вузла (host:port) — не завжди допустиме ім'я теки; справжнє ім'я — у файлі node.txt
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", node)[:60] + "-" + hashlib.sha1(node.encode()).hexdigest()[:8]
+        d = self._dir / safe
+        if not d.exists():
+            d.mkdir(parents=True)
+            (d / "node.txt").write_text(node, encoding="utf-8")
+        return d
+
+    def save(self, node: str, rows: List[MissionDTO]) -> str:
+        d = self._node_dir(node)
+        key = f"{time.time_ns():020d}"
+        tmp = d / f"{key}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("".join(m.model_dump_json() + "\n" for m in rows))
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(d / f"{key}.jsonl")
+        return key
+
+    def list(self) -> List[Tuple[str, str, int]]:
+        out = []
+        for d in sorted(p for p in self._dir.iterdir() if p.is_dir()):
+            name_file = d / "node.txt"
+            if not name_file.exists():
+                continue
+            node = name_file.read_text(encoding="utf-8").strip()
+            for tmp in d.glob("*.tmp"):     # вивантаження обірвалось до перейменування — рядки ще в буфері
+                tmp.unlink(missing_ok=True)
+            for p in sorted(d.glob("*.jsonl")):
+                with open(p, "rb") as f:
+                    out.append((node, p.stem, sum(1 for line in f if line.strip())))
+        return sorted(out, key=lambda x: x[1])
+
+    def load(self, node: str, key: str) -> List[MissionDTO]:
+        rows = []
+        for line in (self._node_dir(node) / f"{key}.jsonl").read_bytes().splitlines():
+            if line.strip():
+                rows.append(MissionDTO.model_validate_json(line))
+        return rows
+
+    def remove(self, node: str, key: str) -> None:
+        (self._node_dir(node) / f"{key}.jsonl").unlink(missing_ok=True)
 
 
 class FileSearchBacklog(SearchBacklogPort):

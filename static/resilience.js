@@ -40,7 +40,12 @@
       add(fmt(st.generated), 'згенеровано');
       add(fmt(st.inserted), 'записано в БД');
       add(fmt(st.pending), 'у буфері (чекає запису)');
-      for (const [node, n] of Object.entries(st.parked || {})) add(fmt(n), `чекають вузла ${node}`);
+      for (const [node, n] of Object.entries(st.parked || {})) add(fmt(n), `чекають вузла ${node} (у пам'яті)`);
+      for (const [node, n] of Object.entries(st.spilled || {})) add(fmt(n), `вивантажено на диск для ${node}`);
+      for (const [node, n] of Object.entries(st.staged || {})) add(fmt(n), `у missions_overflow для ${node}`);
+      if (st.discarded) add(fmt(st.discarded), 'відкинуто адміністратором');
+      const pol = $('overflow-policy');
+      if (document.activeElement !== pol) pol.value = st.settings.overflow_policy || 'alert';
       add(fmt(st.failed_attempts), 'невдалих спроб');
       const sync = await (await fetch('/api/search/sync')).json();
       add(sync.full ? (sync.rebuilding ? 'перебудова' : 'чекає') : fmt(sync.pending), 'доіндексація пошуку');
@@ -160,7 +165,7 @@
     const clock = (t) => last ? new Date(new Date(last.at).getTime() - (last.t - t) * 1000)
       .toLocaleTimeString('uk', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
     const nodes = [...new Set(nodeSamples.flatMap(s => Object.keys(s.node_rates || {})))].sort();
-    const color = (i) => `var(--series-${(i % 8) + 1})`;
+    const color = (i) => `var(--series-${(i % 4) + 1})`;
     const rate = nodes.map((n, i) => ({ name: n, color: color(i),
       points: nodeSamples.map(s => [s.t, (s.node_rates || {})[n] ?? null]) }));
     const queue = nodes.map((n, i) => ({ name: n, color: color(i),
@@ -171,7 +176,62 @@
     Charts.lineChart($('chart-node-queue'), { series: queue, xFmt: clock, yFmt: num, height: 160, label: 'Черги вузлів' });
   }
 
+  // ---- Переповнення черги: сповіщення в шапці (на всіх вкладках) і дії тут ----
+  const ACTION_UA = { clear: 'Очистити чергу вузла', disk: 'Вивантажити на диск', redistribute: 'Перерозподілити на інші вузли' };
+  let overflow = null;
+  function overflowText(o) {
+    const pct = Math.floor(o.used * 100 / o.limit);
+    const where = o.node ? `вузол ${o.node} не приймає запис, у його черзі ${fmt(o.node_rows)} рядків`
+                         : 'координатор недоступний або БД не встигає за джерелом';
+    return [el('b', {}, o.level === 'full' ? `Черга повна (${fmt(o.used)} з ${fmt(o.limit)})` : `Черга заповнена на ${pct} %`),
+            document.createTextNode(` — ${where}, з ${time(o.since)}.` +
+              (o.level === 'full' ? ' Джерело пригальмовано (backpressure).' : ''))];
+  }
+  async function loadOverflow() {
+    try {
+      const st = await (await fetch('/api/generator')).json();
+      overflow = st.overflow;
+      for (const id of ['overflow-header', 'overflow-res']) {
+        const box = $(id);
+        box.hidden = !overflow;
+        if (!overflow) continue;
+        box.classList.toggle('full', overflow.level === 'full');
+        $(id + '-text').replaceChildren(...overflowText(overflow));
+      }
+      document.querySelectorAll('[data-overflow]').forEach((b) => {
+        b.hidden = !overflow || !overflow.actions.includes(b.dataset.overflow);
+      });
+    } catch (_) {}
+  }
+  document.querySelectorAll('[data-overflow]').forEach((b) => b.addEventListener('click', async () => {
+    if (!overflow || !overflow.node) return;
+    const action = b.dataset.overflow, node = overflow.node;
+    let confirm = false;
+    if (action === 'clear') {
+      if (!window.confirm(`Відкинути назавжди всі рядки, що чекають вузла ${node} (у пам'яті й на диску)? ` +
+                          'Їх не буде записано в БД.')) return;
+      confirm = true;
+    }
+    b.disabled = true;
+    try {
+      const r = await fetch('/api/generator/overflow', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                                         body: JSON.stringify({ action, node, confirm }) });
+      const body = await r.json();
+      alert(r.ok ? body.message : `${ACTION_UA[action]}: ${body.detail}`);
+    } catch (e) { alert(`${ACTION_UA[action]}: ${e}`); }
+    finally { b.disabled = false; loadOverflow(); if (tabActive()) refresh(); }
+  }));
+  $('overflow-goto').addEventListener('click', () => document.querySelector('#tabs button[data-tab="resilience"]').click());
+  $('overflow-policy').addEventListener('change', async (ev) => {
+    const r = await fetch('/api/generator', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+                                              body: JSON.stringify({ overflow_policy: ev.target.value }) });
+    if (!r.ok) alert((await r.json()).detail);
+    loadGen();
+  });
+
   const refresh = () => { loadNodes(); loadGen(); loadBreakers(); loadEvents(); loadNodeRates(); };
   document.querySelector('#tabs button[data-tab="resilience"]').addEventListener('click', refresh);
   setInterval(() => { if (tabActive()) refresh(); }, 2000);
+  setInterval(loadOverflow, 2000);
+  loadOverflow();
 })();

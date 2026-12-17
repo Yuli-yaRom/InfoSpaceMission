@@ -123,6 +123,10 @@ class MissionCommandService(MissionCommandUseCase):
                 self._sync.mark(ids)
 
     # ---- Генератор навантаження ----
+    async def index_only(self, missions: List[MissionDTO]) -> None:
+        """Лише проіндексувати (рядки поки в missions_overflow, а не в основній таблиці)."""
+        await self._index(missions)
+
     async def ingest(self, missions: List[MissionDTO], idempotent: bool = False,
                      index: bool = True, restored: bool = False) -> BatchTiming:
         """Масовий запис пачки. Помилка БД прокидається — генератор повторить пачку;

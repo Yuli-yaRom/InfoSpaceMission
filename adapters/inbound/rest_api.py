@@ -14,7 +14,8 @@ from domain.dtos import RecommendationDTO
 from domain.mission_dtos import (
     AstronautProfileDTO, AstronautSearchResultDTO, BenchmarkRunDTO, BenchmarkStartRequest, BreakerStatusDTO,
     ClusterEventDTO, DeleteResultDTO, ExplainDTO,
-    GeneratorSettingsPatch, GeneratorStatusDTO, MapReduceResultDTO, MetricSampleDTO,
+    GeneratorSettingsPatch, GeneratorStatusDTO, MapReduceResultDTO, MetricSampleDTO, OverflowActionRequest,
+    OverflowActionResultDTO,
     MissionCreateRequest, MissionDetailsDTO, MissionDTO, MissionFilter, MissionPageDTO, NodeHealthDTO,
     RecentQueryDTO, ResilienceCheckDTO, ResilienceSnapshotDTO, SearchResultDTO, ShadowReadSettingsPatch,
     ShadowReadStatusDTO,
@@ -203,9 +204,25 @@ class GeneratorControlRestController:
         self.router = APIRouter(prefix="/api")
         self.router.add_api_route("/generator", self.get_status, methods=["GET"], response_model=GeneratorStatusDTO)
         self.router.add_api_route("/generator", self.update, methods=["PUT"], response_model=GeneratorStatusDTO)
+        self.router.add_api_route("/generator/overflow", self.overflow, methods=["POST"],
+                                  response_model=OverflowActionResultDTO)
 
     async def get_status(self) -> GeneratorStatusDTO:
         return self._gen.status()
+
+    async def overflow(self, req: OverflowActionRequest) -> OverflowActionResultDTO:
+        """Рішення адміністратора про чергу вузла, що не приймає запис: clear (з confirm) | disk | redistribute.
+        Дозволено й під час заміру: це рішення про безпеку даних, а не налаштування навантаження."""
+        try:
+            return await self._gen.overflow_action(req.action, req.node, req.confirm)
+        except LookupError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=428, detail=str(e))
+        except (ValueError, NotImplementedError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:  # noqa: BLE001 — напр. жоден інший воркер не прийняв рядки
+            raise HTTPException(status_code=503, detail=f"Дія не вдалася: {e}")
 
     async def update(self, patch: GeneratorSettingsPatch) -> GeneratorStatusDTO:
         if self._locked():

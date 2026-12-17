@@ -39,7 +39,9 @@ from adapters.outbound.in_memory_mission_repository import (
     InMemoryRecentQueries, InMemoryRecommendationCache, InMemorySearchCache,
 )
 from adapters.outbound.seed_data import seed_missions
-from adapters.outbound.state_files import FileBufferJournal, FileSearchBacklog, InMemorySearchBacklog
+from adapters.outbound.state_files import (
+    FileBufferJournal, FileOverflowSpill, FileSearchBacklog, InMemorySearchBacklog,
+)
 from application.astronaut_service import AstronautService
 from application.benchmark_service import BenchmarkService
 from application.circuit_breaker import BreakerRegistry, CircuitBreaker, Guarded
@@ -106,6 +108,7 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
         astronaut_repo = InMemoryAstronautRepository(repo)
 
     topology = "у пам'яті (імітація 3 вузлів)"
+    staging = None   # «Перерозподілити на інші вузли»: missions_overflow на воркерах
     if database_url and (citus_workers or single_node):
         from adapters.outbound.citus_cluster import PgConn, parse_workers, setup_citus
         from adapters.outbound.citus_sharding_adapter import CitusShardAdapter
@@ -115,10 +118,15 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
         coord_host = os.getenv("CITUS_COORDINATOR_HOST", coord.host)
         startup.append(lambda: _retry("Citus", lambda: setup_citus(coord, coord_host, workers)))
         shards = CitusShardAdapter(coord)
+        if len(workers) > 1:
+            from adapters.outbound.overflow_staging import CitusOverflowStaging
+            staging = CitusOverflowStaging(workers, coord.user, coord.password, coord.database)
         shutdown.append(shards.close)
     elif isinstance(repo, InMemoryMissionRepository):
         from adapters.outbound.in_memory_shards import InMemoryShardCluster
+        from adapters.outbound.overflow_staging import staging_for
         shards = InMemoryShardCluster(repo)
+        staging = staging_for(shards)
     else:
         shards = None  # PostgreSQL без Citus: сторінка шардінгу недоступна
         topology = "PostgreSQL без Citus"
@@ -181,7 +189,9 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
         buffer_limit=int(os.getenv("GENERATOR_BUFFER", "100000")),
         journal=FileBufferJournal(f"{spool_dir}/buffer") if spool_dir else None,
         # Запис по вузлах: відмова одного воркера не зупиняє запис на інші (без Citus — пачка цілком)
-        router=shards if isinstance(shards, WriteRouterPort) else None)
+        router=shards if isinstance(shards, WriteRouterPort) else None,
+        # Дії адміністратора при переповненні черги вузла
+        spill=FileOverflowSpill(f"{spool_dir}/overflow") if spool_dir else None, staging=staging)
     recorder = MetricsRecorder(repo, generator, ledger)
     resilience = ResilienceService(repo, ledger, generator, health, shards)
     generator.on_event = resilience.log_event

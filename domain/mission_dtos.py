@@ -169,6 +169,10 @@ class GeneratorSettingsDTO(BaseModel):
     updates_per_second: int = Field(default=0, ge=0, le=50_000)
     deletes_per_second: int = Field(default=0, ge=0, le=50_000)
     bulk_update_every_s: int = Field(default=0, ge=0, le=3600)  # 0 — вимкнено
+    # Що робити, коли черга заповнилась (буфер у пам'яті повний, бо вузол не приймає запис):
+    #   alert — лише сповістити адміністратора й пригальмувати джерело (backpressure), рішення за ним;
+    #   disk — автоматично вивантажити чергу вузла на диск; redistribute — на інші вузли (missions_overflow)
+    overflow_policy: Literal["alert", "disk", "redistribute"] = "alert"
 
 
 class GeneratorSettingsPatch(BaseModel):
@@ -180,6 +184,31 @@ class GeneratorSettingsPatch(BaseModel):
     updates_per_second: Optional[int] = Field(default=None, ge=0, le=50_000)
     deletes_per_second: Optional[int] = Field(default=None, ge=0, le=50_000)
     bulk_update_every_s: Optional[int] = Field(default=None, ge=0, le=3600)
+    overflow_policy: Optional[Literal["alert", "disk", "redistribute"]] = None
+
+
+class OverflowAlertDTO(BaseModel):
+    """Черга заповнюється: сповіщення адміністратору з вибором дії."""
+    level: str                    # warning (≥ 80 % буфера) | full (буфер повний — джерело пригальмовано)
+    used: int                     # рядків чекає в пам'яті (буфер + черги вузлів)
+    limit: int                    # buffer_limit
+    since: str                    # з якого часу
+    node: Optional[str] = None    # вузол із найбільшою чергою — до нього застосовуються дії
+    node_rows: int = 0
+    actions: List[str] = []       # доступні дії: clear | disk | redistribute
+
+
+class OverflowActionRequest(BaseModel):
+    action: Literal["clear", "disk", "redistribute"]
+    node: str
+    confirm: bool = False         # обов'язково для clear: рядки буде відкинуто назавжди
+
+
+class OverflowActionResultDTO(BaseModel):
+    action: str
+    node: str
+    rows: int                     # скільки рядків оброблено
+    message: str
 
 
 class GeneratorStatusDTO(BaseModel):
@@ -200,6 +229,13 @@ class GeneratorStatusDTO(BaseModel):
     # Рядки, що чекають, поки вузол знову прийме запис: вузол -> кількість (уже входять у pending).
     # Інші вузли тим часом пишуть далі (стан partial)
     parked: Dict[str, int] = {}
+    # Рядки вузла, вивантажені на диск («Вивантажити на диск») і перенесені на інші вузли в missions_overflow
+    # («Перерозподілити»): теж входять у pending, бо в основній таблиці їх ще немає
+    spilled: Dict[str, int] = {}
+    staged: Dict[str, int] = {}
+    discarded: int = 0            # рядків відкинуто адміністратором («Очистити чергу вузла»)
+    memory_pending: int = 0       # з pending — у пам'яті; саме воно обмежене buffer_limit
+    overflow: Optional[OverflowAlertDTO] = None
 
 
 class ShadowReadSettingsDTO(BaseModel):
