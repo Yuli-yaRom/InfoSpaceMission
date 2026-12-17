@@ -21,6 +21,18 @@ x-citus-worker: &citus-worker
   # з кодом 2, PostgreSQL 16 вважає це аварією свого процесу і перезапускає ВСІ з'єднання вузла
   # ("server process exited with exit code 2"). Під навантаженням це валило всі воркери одночасно
   init: true
+  # Пам'ять PostgreSQL розрахована на Docker із ~20 ГБ (Docker Desktop → Settings → Resources): 3 воркери
+  # по 1,5 ГБ shared_buffers + координатор 0,5 ГБ + Elasticsearch 4 ГБ heap, решта — кеш файлів ОС.
+  # З типовими 128 МБ і 8 ГБ на весь Docker дані (~100 ГБ) читаються з диска: пошук — секунди, а не мс
+  # (docs/load_testing.md, розділ «Вузькі місця»). На машині з меншою пам'яттю — менші значення в .env.
+  # Задано через -c, а не postgresql.conf: так діє й для наявних томів з даними
+  command: >-
+    postgres
+    -c shared_buffers=${PG_WORKER_SHARED_BUFFERS:-1536MB}
+    -c effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-6GB}
+    -c work_mem=${PG_WORK_MEM:-32MB}
+    -c maintenance_work_mem=${PG_MAINTENANCE_WORK_MEM:-512MB}
+    -c max_wal_size=${PG_MAX_WAL_SIZE:-4GB}
   healthcheck:
     # pg_isready здається сам (-t 5) раніше, ніж Docker уб'є перевірку (timeout 10s): під навантаженням
     # відповідь буває повільною, а вбита перевірка лишає «осиротілий» pg_isready (див. init: true)
@@ -45,6 +57,14 @@ services:
       - citus_coordinator:/var/lib/postgresql/data
     ports:
       - "5432:5432"
+    # Координатор даних не зберігає (лише метадані й злиття результатів) — йому менше пам'яті, ніж воркерам
+    command: >-
+      postgres
+      -c shared_buffers=${PG_COORDINATOR_SHARED_BUFFERS:-512MB}
+      -c effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-6GB}
+      -c work_mem=${PG_WORK_MEM:-32MB}
+      -c maintenance_work_mem=${PG_MAINTENANCE_WORK_MEM:-512MB}
+      -c max_wal_size=${PG_MAX_WAL_SIZE:-4GB}
     # init: true — PID 1 у контейнері стає мінімальний init (tini), а не сам PostgreSQL. Без нього процеси
     # healthcheck, які Docker обірвав по тайм-ауту, «всиновлює» postmaster; коли такий pg_isready завершується
     # з кодом 2, PostgreSQL 16 вважає це аварією свого процесу і перезапускає ВСІ з'єднання вузла
@@ -81,7 +101,9 @@ services:
       - xpack.security.enabled=false
       # Індекс місій створює лише застосунок (зі своїм маппінгом), а не сам Elasticsearch при першому записі
       - action.auto_create_index=-missions*,+*
-      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+      # Heap — до половини пам'яті ES; друга половина й більше — кеш файлів ОС для індексу (29 ГБ на
+      # 190 млн документів). З 512 МБ і 8 ГБ на весь Docker пошук читав індекс з диска (0,5–8 с на запит)
+      - "ES_JAVA_OPTS=-Xms${ES_HEAP:-4g} -Xmx${ES_HEAP:-4g}"
     volumes:
       - esdata:/usr/share/elasticsearch/data
     ports:
