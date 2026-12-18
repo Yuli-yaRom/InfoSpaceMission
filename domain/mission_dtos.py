@@ -454,8 +454,8 @@ class SearchSyncStatusDTO(BaseModel):
 class ShardInfoDTO(BaseModel):
     shard_id: int
     node: str
-    rows: int
-    size_bytes: int = 0
+    rows: Optional[int] = None          # None — вузол не відповів вчасно
+    size_bytes: Optional[int] = None
 
 
 class NodeTotalDTO(BaseModel):
@@ -469,6 +469,8 @@ class ShardDistributionDTO(BaseModel):
     total_rows: int
     shards: List[ShardInfoDTO]
     nodes: List[NodeTotalDTO]
+    approximate: bool = False           # рядки — оцінка зі статистики PostgreSQL, а не count(*)
+    warnings: List[str] = []            # які частини не вдалося отримати (таймаут, блокування)
 
 
 class ExplainDTO(BaseModel):

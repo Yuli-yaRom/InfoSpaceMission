@@ -918,20 +918,35 @@ function bars(container, rows, valueKey, labelFn, suffixFn) {
 }
 
 async function loadDistribution() {
+  const meta = $('dist-meta');
+  meta.textContent = 'Завантаження…';
+  // Сервер обмежує кожен крок 5 с; клієнтський ліміт — запобіжник, щоб сторінка не висіла мовчки
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 30000);
   try {
-    const res = await fetch('/api/sharding/distribution');
-    if (!res.ok) throw new Error(res.status);
+    const res = await fetch('/api/sharding/distribution', { signal: ctrl.signal });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.detail || `HTTP ${res.status}`);
+    }
     const d = await res.json();
-    $('dist-meta').textContent = `Ключ розподілу: ${d.distribution_column} · ${d.total_rows.toLocaleString('uk')} рядків · ${d.shards.length} шардів на ${d.nodes.length} вузлах`;
-    bars($('dist-nodes'), d.nodes, 'rows', n => n.node, n => `${n.rows.toLocaleString('uk')} (${d.total_rows ? Math.round(100 * n.rows / d.total_rows) : 0}%)`);
+    const approx = d.approximate ? '≈' : '';
+    meta.textContent = `Ключ розподілу: ${d.distribution_column} · ${approx}${d.total_rows.toLocaleString('uk')} рядків · ${d.shards.length} шардів на ${d.nodes.length} вузлах`
+      + (d.approximate ? ' (оцінка зі статистики PostgreSQL)' : '')
+      + (d.warnings && d.warnings.length ? ' · ⚠ ' + d.warnings.join('; ') : '');
+    bars($('dist-nodes'), d.nodes, 'rows', n => n.node, n => `${approx}${n.rows.toLocaleString('uk')} (${d.total_rows ? Math.round(100 * n.rows / d.total_rows) : 0}%)`);
     const tb = $('dist-shards'); tb.replaceChildren();
     for (const s of d.shards) {
       const tr = el('tr');
-      tr.append(el('td', {}, s.shard_id), el('td', {}, s.node), el('td', { class: 'num' }, s.rows.toLocaleString('uk')),
+      tr.append(el('td', {}, s.shard_id), el('td', {}, s.node),
+                el('td', { class: 'num' }, s.rows == null ? '–' : approx + s.rows.toLocaleString('uk')),
                 el('td', { class: 'num' }, s.size_bytes ? (s.size_bytes / 1024).toFixed(0) + ' КБ' : '–'));
       tb.appendChild(tr);
     }
-  } catch (_) { $('dist-meta').textContent = 'Шардінг недоступний (потрібен Citus або запуск без DATABASE_URL)'; }
+  } catch (e) {
+    meta.textContent = e.name === 'AbortError'
+      ? 'Кластер не відповів за 30 с — спробуйте «Оновити» пізніше'
+      : `Шардінг недоступний: ${e.message}`;
+  } finally { clearTimeout(timer); }
 }
 $('dist-refresh').addEventListener('click', loadDistribution);
 $('rebalance').addEventListener('click', async () => {
