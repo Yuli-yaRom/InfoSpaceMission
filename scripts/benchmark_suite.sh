@@ -3,6 +3,7 @@
 #
 #   ./scripts/benchmark_suite.sh cluster [хвилин]   # 3 воркери: 4.1, 4.2, модифікації, з ES (~1 год 40 хв)
 #   ./scripts/benchmark_suite.sh single  [хвилин]   # 1 вузол: 4.1, 4.2 (~40 хв)
+#   SHORT=1 ./scripts/benchmark_suite.sh cluster    # одна модифікація, з ES 15 хв (~1 год)
 #
 # Робочий стек (docker compose, ваші дані) лише ЗУПИНЯЄТЬСЯ (stop, без видалення томів) — порти 8000/5432/9200
 # потрібні тестовому — і запускається знову наприкінці. Заміри йдуть в окремому проєкті compose з власними
@@ -28,10 +29,13 @@ fi
 echo "Зупиняю робочий стек (дані лишаються в томах)…"
 docker compose stop
 trap 'echo "Повертаю робочий стек…"; docker compose up -d' EXIT
+# macOS: не дати комп'ютеру заснути посеред заміру (сон зупиняє Docker і псує цифри). Закрита кришка на
+# батареї все одно приспить — тримайте на зарядці з відкритою кришкою
+if command -v caffeinate >/dev/null; then caffeinate -dims -w $$ & fi
 
 $COMPOSE up -d --build
 until curl -sf -m 3 localhost:8000/api/stats >/dev/null; do sleep 3; done
-$COMPOSE exec -T app python -m tools.benchmark_suite --plan "$PLAN" --minutes "$MINUTES"
+$COMPOSE exec -T app python -m tools.benchmark_suite --plan "$PLAN" --minutes "$MINUTES" ${SHORT:+--short}
 
 if [ "${KEEP:-0}" = "1" ]; then
   $COMPOSE stop

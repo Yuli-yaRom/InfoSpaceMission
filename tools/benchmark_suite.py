@@ -36,6 +36,7 @@ class Suite:
         self.c, self.minutes, self.topology = client, minutes, topology
         self.rows: List[dict] = []
         self.start_rows: Optional[int] = None
+        self.short = False          # --short: коротка серія для обмеженого часу
 
     def log(self, msg: str) -> None:
         print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
@@ -115,13 +116,15 @@ class Suite:
 
     def plan_cluster(self) -> None:
         self.plan_single()
-        self.bench("без модифікацій (база для порівняння)", 10)
-        self.bench("UPDATE 500/с + DELETE 100/с", 10, updates_per_second=500, deletes_per_second=100)
+        if not self.short:
+            self.bench("без модифікацій (база для порівняння)", 10)
+            self.bench("UPDATE 500/с + DELETE 100/с", 10, updates_per_second=500, deletes_per_second=100)
         self.bench("UPDATE 500/с + DELETE 100/с + масовий UPDATE кожні 10 с", 10,
                    updates_per_second=500, deletes_per_second=100, bulk_update_every_s=10)
         fresh = self.delete_all()
-        self.bench(f"{self.topology}, з ES, {self.minutes:g} хв" + ("" if fresh else " (непорожня таблиця)"),
-                   self.minutes, index_search=True)
+        es_minutes = self.minutes / 2 if self.short else self.minutes
+        self.bench(f"{self.topology}, з ES, {es_minutes:g} хв" + ("" if fresh else " (непорожня таблиця)"),
+                   es_minutes, index_search=True)
 
 
 def _fmt(v, unit="") -> str:
@@ -150,9 +153,12 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--plan", choices=["single", "cluster"], required=True)
     ap.add_argument("--minutes", type=float, default=30)
+    ap.add_argument("--short", action="store_true",
+                    help="коротка серія: одна модифікація замість трьох, з ES — половина тривалості (~1 год)")
     args = ap.parse_args()
     with httpx.Client(base_url=APP_URL, timeout=60) as c:
         suite = Suite(c, args.minutes, os.getenv("TOPOLOGY_NAME", args.plan))
+        suite.short = args.short
         suite.wait_ready()
         stats = c.get("/api/stats").json()
         suite.start_rows = stats["total_documents"]
