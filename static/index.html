@@ -117,6 +117,12 @@
   .chart-sub { color:var(--muted); font-size:12px; margin:0 0 4px; }
   .result { margin-top:10px; font-size:13px; }
   .danger { background:var(--err) !important; }
+  .logs { font:12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; max-height:420px; overflow-y:auto;
+          background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:6px 8px; }
+  .logs div { white-space:pre-wrap; word-break:break-word; padding:1px 0; }
+  .logs .t { color:var(--muted); } .logs .n { color:var(--muted); }
+  .logs .ERROR, .logs .CRITICAL { color:var(--err); font-weight:600; } .logs .WARNING { color:#b7791f; }
+  .logs .INFO { color:var(--good); } .logs .DEBUG { color:var(--muted); }
   .events { list-style:none; margin:0; padding:0; font-size:13px; max-height:320px; overflow-y:auto; }
   .events li { padding:6px 0; border-bottom:1px solid var(--line); display:grid; grid-template-columns:70px 1fr; gap:8px; }
   .events time { color:var(--muted); font-variant-numeric:tabular-nums; }
@@ -562,8 +568,21 @@ docker compose exec citus-coordinator psql -U space -c "TRUNCATE missions"</code
     </div>
 
     <div class="card">
-      <h3 style="margin:0 0 8px">Журнал подій</h3>
-      <ul class="events" id="events"></ul>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:0 0 8px">
+        <h3 style="margin:0">Журнал (логи застосунку)</h3>
+        <label>Рівень
+          <select id="log-level">
+            <option value="DEBUG">DEBUG і вище</option>
+            <option value="INFO" selected>INFO і вище</option>
+            <option value="WARNING">WARNING і вище</option>
+            <option value="ERROR">лише ERROR</option>
+          </select>
+        </label>
+        <input id="log-q" type="search" placeholder="пошук у логах (напр. worker-2, Подія)" style="flex:1;min-width:180px">
+        <label><input type="checkbox" id="log-pause"> пауза</label>
+      </div>
+      <p class="hint" style="margin:0 0 6px">Ті самі рядки, що пишуться в <code>logs/app.log</code> (рівні — у <code>config/logging.yaml</code>); найновіші зверху</p>
+      <div class="logs" id="logs"></div>
     </div>
   </section>
 </main>

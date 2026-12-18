@@ -5,7 +5,8 @@ import logging.handlers
 import os
 import sys
 from pathlib import Path
-from typing import Optional
+from datetime import datetime, timezone
+from typing import List, Optional
 
 import yaml
 
@@ -36,6 +37,7 @@ def configure_logging(path: Optional[str] = None, level: Optional[str] = None) -
             if name in section.get("handlers", []):
                 section["handlers"] = [h for h in section["handlers"] if h != name]
     logging.config.dictConfig(config)
+    attach_memory_logs()
     for name, why in broken.items():
         logging.getLogger("app").warning("Файл логів недоступний (%s) — пишемо лише в консоль", why)
     level = (level or os.getenv("LOG_LEVEL") or "").strip().upper()
@@ -47,6 +49,48 @@ def configure_logging(path: Optional[str] = None, level: Optional[str] = None) -
     logging.getLogger("app").info("Логи налаштовано з %s%s", config_path,
                                   f" (рівень застосунку {level})" if level else "")
     return config_path
+
+
+class MemoryLogHandler(logging.Handler):
+    """Останні записи логу в пам'яті — для журналу в UI (GET /api/logs). Ті самі записи, що йдуть у
+    logs/app.log: рівні й логери з config/logging.yaml діють і тут."""
+
+    def __init__(self, capacity: int = 2000):
+        super().__init__(level=logging.DEBUG)
+        from collections import deque
+        self.records = deque(maxlen=capacity)
+        self.seq = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = record.getMessage()
+            if record.exc_info and record.exc_info[1] is not None:
+                msg += f" ({type(record.exc_info[1]).__name__}: {record.exc_info[1]})"
+            self.seq += 1
+            self.records.append({"seq": self.seq, "at": datetime.fromtimestamp(record.created, timezone.utc)
+                                 .isoformat(timespec="milliseconds"), "level": record.levelname,
+                                 "logger": record.name, "message": msg})
+        except Exception:  # noqa: BLE001 — журнал у пам'яті не має права зламати логування
+            pass
+
+    def query(self, min_level: str = "INFO", after: int = 0, limit: int = 200, text: str = "") -> List[dict]:
+        floor = logging.getLevelName(min_level.upper())
+        floor = floor if isinstance(floor, int) else logging.INFO
+        text = text.lower()
+        out = [r for r in self.records if r["seq"] > after and logging.getLevelName(r["level"]) >= floor
+               and (not text or text in r["message"].lower() or text in r["logger"].lower())]
+        return out[-limit:][::-1]          # найновіші першими
+
+
+MEMORY_LOGS = MemoryLogHandler()
+
+
+def attach_memory_logs() -> MemoryLogHandler:
+    """Під'єднати журнал у пам'яті до кореневого логера (один раз; і після dictConfig, який скидає обробники)."""
+    root = logging.getLogger()
+    if MEMORY_LOGS not in root.handlers:
+        root.addHandler(MEMORY_LOGS)
+    return MEMORY_LOGS
 
 
 class SafeRotatingFileHandler(logging.handlers.RotatingFileHandler):

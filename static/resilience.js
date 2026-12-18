@@ -79,18 +79,27 @@
     } catch (_) {}
   }
 
+  // Журнал: справжні рядки логу застосунку (GET /api/logs) — формат як у logs/app.log
   async function loadEvents() {
+    if ($('log-pause').checked) return;
     try {
-      const evs = await (await fetch('/api/cluster/events?limit=50')).json();
-      const ul = $('events'); ul.replaceChildren();
-      if (!evs.length) ul.appendChild(el('li', { style: 'display:block;color:var(--muted)' }, 'Подій ще немає'));
-      for (const e of evs) {
-        const li = el('li');
-        li.append(el('time', {}, time(e.at)), el('span', { class: e.level }, e.message));
-        ul.appendChild(li);
+      const qs = new URLSearchParams({ level: $('log-level').value, limit: 300, q: $('log-q').value.trim() });
+      const d = await (await fetch('/api/logs?' + qs)).json();
+      const box = $('logs'); box.replaceChildren();
+      if (!d.items.length) box.appendChild(el('div', { class: 'n' }, 'Записів немає (змініть рівень або пошук)'));
+      for (const r of d.items) {
+        const at = new Date(r.at);
+        const ts = at.toLocaleDateString('sv') + ' ' + at.toLocaleTimeString('uk', { hour12: false }) + ',' +
+          String(at.getMilliseconds()).padStart(3, '0');
+        const line = el('div');
+        line.append(el('span', { class: 't' }, ts + ' '), el('span', { class: r.level }, r.level.padEnd(7) + ' '),
+          el('span', { class: 'n' }, r.logger + ': '), document.createTextNode(r.message));
+        box.appendChild(line);
       }
     } catch (_) {}
   }
+  $('log-level').addEventListener('change', loadEvents);
+  $('log-q').addEventListener('input', () => { clearTimeout(loadEvents.t); loadEvents.t = setTimeout(loadEvents, 300); });
 
   function perNodeTable(before, after) {
     const nodes = [...new Set([...Object.keys(before || {}), ...Object.keys(after || {})])].sort();
