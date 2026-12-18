@@ -24,6 +24,7 @@ from typing import Callable, List, Optional
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
+from adapters.inbound.load_shedding import ReadBulkhead
 from adapters.inbound.rest_api import (
     AstronautRestController, BenchmarkRestController, DataAdminRestController, GeneratorControlRestController,
     MetricsRestController, MissionQueryRestController, MissionRestController,
@@ -243,9 +244,19 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
             await step()
 
     app = FastAPI(title="InfoSpaceMission", lifespan=lifespan)
+    search_service = MissionSearchService(search, search_cache, recent, ttl_seconds=SEARCH_CACHE_TTL)
     app.include_router(MissionSearchRestController(
-        MissionSearchService(search, search_cache, recent, ttl_seconds=SEARCH_CACHE_TTL),
-        RecommendationService(repo, search, rec_cache)).router)
+        search_service, RecommendationService(repo, search, rec_cache)).router)
+    # Backpressure для читання: понад READ_MAX_CONCURRENT читань з БД — одразу 503, а не черга без меж
+    app.add_middleware(ReadBulkhead, limit=int(os.getenv("READ_MAX_CONCURRENT", "12")), registry=app.state)
+
+    @app.get("/api/load-shedding")
+    async def load_shedding() -> dict:
+        """Скільки запитів прийнято й відхилено обмежувачами: доказ, що система відмовляє швидко, а не висне."""
+        db = getattr(app.state, "read_bulkhead", None)
+        return {"db_reads": db.snapshot() if db else None,
+                "search": {"limit": search_service.MAX_CONCURRENT, "wait_s": search_service.QUEUE_WAIT_S,
+                           "rejected": search_service.rejected}}
     if shards is not None:
         app.include_router(ShardingRestController(ShardingService(shards), MapReduceService(shards)).router)
     app.include_router(SearchSyncRestController(sync).router)
