@@ -42,7 +42,22 @@ class MissionQueryService(MissionQueryUseCase):
         return await asyncio.wait_for(self._search.count_filtered(flt), self.COUNT_TIMEOUT_S)
 
     async def list_missions(self, flt: MissionFilter) -> MissionPageDTO:
-        items = await self._repo.find_by_filters(flt)
+        try:
+            items = await self._repo.find_by_filters(flt)
+        except Exception as db_error:  # noqa: BLE001
+            # Шард або координатор недоступний: Citus не відповість на запит до всіх шардів. В Elasticsearch
+            # лежать усі місії — список з тими самими фільтрами й сортуванням береться звідти
+            if self._search is None:
+                raise
+            log.warning("Список місій: БД недоступна (%s) — віддаємо з Elasticsearch", type(db_error).__name__)
+            try:
+                page = await self._search.search("", flt)
+                exact = await self._index_count(flt)
+            except Exception:  # noqa: BLE001 — і ES недоступний: повертаємо помилку БД
+                raise db_error from None
+            total = exact if exact is not None else page.total
+            return MissionPageDTO(total=total, total_exact=exact is not None or page.total_exact,
+                                  items=[h.mission for h in page.items], total_source="elasticsearch-fallback")
         # Не менше, ніж уже видно: ES може трохи відставати від БД (індексація ~1 с, або генератор пише
         # з вимкненим «Індексувати в Elasticsearch»), а сторінка, яку бачить користувач, точно існує
         seen = flt.offset + len(items) + (1 if len(items) == flt.limit else 0)

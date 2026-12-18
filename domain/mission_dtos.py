@@ -130,7 +130,8 @@ class MissionPageDTO(BaseModel):
     total: int
     items: List[MissionDTO]
     total_exact: bool = True   # False — total лише нижня межа («понад N»), див. MissionQueryService
-    total_source: str = "sql"  # звідки кількість: "elasticsearch" (точно за фільтрами) або "sql"
+    total_source: str = "sql"  # "elasticsearch" (кількість з ES) | "sql" | "elasticsearch-fallback" (БД недоступна:
+    #                            і рядки, і кількість — з ES)
 
 
 class StatsDTO(BaseModel):
