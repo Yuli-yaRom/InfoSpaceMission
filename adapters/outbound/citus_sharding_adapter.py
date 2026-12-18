@@ -36,6 +36,17 @@ _SQL = {
         WHERE w <> '' AND created_at <= $1 GROUP BY 1, 2""",
 }
 
+# Оцінка рядків шарда без читання таблиці. n_live_tup (статистика) точний і свіжий, але обнуляється після
+# аварійної зупинки вузла чи перемикання на репліку: тоді шард у 65 млн рядків показувався б як «81 725».
+# Ознака обнулення — жодної позначки vacuum/analyze у статистиці; тоді беремо reltuples із каталогу (він
+# переживає перезапуск і реплікується) плюс те, що вставлено після обнулення.
+_SHARD_ROWS_ESTIMATE_SQL = """SELECT CASE
+    WHEN s.relid IS NULL THEN greatest(c.reltuples, 0)::bigint
+    WHEN coalesce(s.last_vacuum, s.last_autovacuum, s.last_analyze, s.last_autoanalyze) IS NULL
+         AND c.reltuples > 0 THEN c.reltuples::bigint + s.n_live_tup
+    ELSE s.n_live_tup END
+  FROM pg_class c LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid WHERE c.oid = '%s'::regclass"""
+
 _PLACEMENTS_SQL = """
     SELECT s.shardid, n.nodename, n.nodeport
     FROM pg_dist_shard s
@@ -67,6 +78,7 @@ _NODES_SQL = """
 class CitusShardAdapter(ShardingInfoPort, ShardMapPort, ClusterHealthPort, WriteRouterPort):
     HEALTH_TIMEOUT = 2.0
     PLACEMENTS_TTL = 10.0   # після перенесення шарду (ребалансування) карта оновиться за ≤ 10 с
+    DISTRIBUTION_TIMEOUT = 5.0   # на кожен крок distribution(): сторінка не висить, коли воркер завис
 
     def __init__(self, coordinator: PgConn):
         self._coord = coordinator
@@ -148,24 +160,48 @@ class CitusShardAdapter(ShardingInfoPort, ShardMapPort, ClusterHealthPort, Write
         return out
 
     # ---------- ShardingInfoPort ----------
+    async def _per_shard(self, conn: asyncpg.Connection, command: str, what: str,
+                         warnings: List[str]) -> Dict[int, int]:
+        """run_command_on_shards з таймаутом: зависання одного воркера не блокує всю відповідь."""
+        try:
+            recs = await conn.fetch("SELECT shardid, success, result FROM run_command_on_shards('missions', $1)",
+                                    command, timeout=self.DISTRIBUTION_TIMEOUT)
+        except (asyncio.TimeoutError, asyncpg.PostgresError, OSError) as e:
+            warnings.append(f"{what}: воркери не відповіли за {self.DISTRIBUTION_TIMEOUT:.0f} с ({type(e).__name__})")
+            return {}
+        failed = [r["shardid"] for r in recs if not r["success"]]
+        if failed:
+            warnings.append(f"{what}: не вдалося для шардів {', '.join(map(str, failed))}")
+        return {r["shardid"]: int(r["result"]) for r in recs if r["success"] and r["result"] is not None}
+
     async def distribution(self) -> ShardDistributionDTO:
+        """Під навантаженням точний count(*) по всіх шардах і citus_shards (розміри без таймауту)
+        могли висіти хвилинами, тож:
+        * розміщення шардів — лише каталог координатора (не звертається до воркерів);
+        * рядки — n_live_tup зі статистики воркера: не читає таблицю й не чекає блокувань;
+        * розмір — pg_total_relation_size з lock_timeout, щоб не чекати на перенесення шарда;
+        * кожен крок має таймаут; що не вдалося — порожнє поле й попередження, решта відповіді є."""
+        warnings: List[str] = []
+        t = self.DISTRIBUTION_TIMEOUT
         pool = await self._get_pool()
-        async with pool.acquire() as conn:
-            counts = {r["shardid"]: int(r["result"]) for r in await conn.fetch(
-                "SELECT shardid, result FROM run_command_on_shards('missions', $$SELECT count(*) FROM %s$$)")}
-            meta = await conn.fetch(
-                "SELECT shardid, nodename, nodeport, shard_size FROM citus_shards "
-                "WHERE table_name = 'missions'::regclass ORDER BY shardid")
+        async with pool.acquire(timeout=t) as conn:
+            meta = await conn.fetch(_PLACEMENTS_SQL, timeout=t)
+            counts = await self._per_shard(conn, _SHARD_ROWS_ESTIMATE_SQL, "кількість рядків", warnings)
+            sizes = await self._per_shard(
+                conn, "SELECT CASE WHEN set_config('lock_timeout', '1s', true) IS NOT NULL "
+                "THEN pg_total_relation_size('%s') END",
+                "розмір", warnings)
         shards = [ShardInfoDTO(shard_id=r["shardid"], node=f"{r['nodename']}:{r['nodeport']}",
-                               rows=counts.get(r["shardid"], 0), size_bytes=int(r["shard_size"] or 0))
+                               rows=counts.get(r["shardid"]), size_bytes=sizes.get(r["shardid"]))
                   for r in meta]
         per_node: Dict[str, List[ShardInfoDTO]] = defaultdict(list)
         for s in shards:
             per_node[s.node].append(s)
-        nodes = [NodeTotalDTO(node=n, shards=len(ss), rows=sum(s.rows for s in ss))
+        nodes = [NodeTotalDTO(node=n, shards=len(ss), rows=sum(s.rows or 0 for s in ss))
                  for n, ss in sorted(per_node.items())]
-        return ShardDistributionDTO(distribution_column=DISTRIBUTION_COLUMN, total_rows=sum(s.rows for s in shards),
-                                    shards=shards, nodes=nodes)
+        return ShardDistributionDTO(distribution_column=DISTRIBUTION_COLUMN,
+                                    total_rows=sum(s.rows or 0 for s in shards),
+                                    shards=shards, nodes=nodes, approximate=True, warnings=warnings)
 
     async def explain(self, body: str) -> List[ExplainDTO]:
         body = body.lower()
