@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import AsyncIterator, List, Optional
 
 import asyncpg
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import selectinload
 
@@ -189,12 +189,29 @@ class SqlMissionRepository(MissionRepositoryPort):
         # ix_missions_year_name_id читається просто у зворотному напрямі, і обидва варіанти — мілісекунди.
         # Звичайний «рік ↑, назва ↑» потребував би сортування ~1 млн рядків року в кожному шарді (десятки секунд)
         # або ще одного індексу на ~18 ГБ
-        order = ((MissionRow.launch_year.asc(), MissionRow.name.desc(), MissionRow.id.desc()) if flt.order == "asc"
-                 else (MissionRow.launch_year.desc(), MissionRow.name, MissionRow.id))
         stmt = (self._where(select(MissionRow), flt)
-                .order_by(*order)
+                .order_by(*self._order(flt))
                 .offset(flt.offset).limit(flt.limit).options(_WITH_CREW))
         async with self._session() as s:
+            return [r.to_dto() for r in (await s.scalars(stmt)).all()]
+
+    @staticmethod
+    def _order(flt: MissionFilter):
+        return ((MissionRow.launch_year.asc(), MissionRow.name.desc(), MissionRow.id.desc()) if flt.order == "asc"
+                else (MissionRow.launch_year.desc(), MissionRow.name, MissionRow.id))
+
+    async def find_by_text(self, words: List[str], flt: MissionFilter, timeout_s: float) -> List[MissionDTO]:
+        # Без індексу: ILIKE перебирає рядки в порядку індексу сторінки, доки не набере сторінку збігів.
+        # Часті слова (rover, landed) — десятки–сотні мс; рідкісні — повний перебір, тому statement_timeout
+        stmt = self._where(select(MissionRow), flt)
+        for w in words:
+            pat = "%" + w.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            stmt = stmt.where(or_(MissionRow.name.ilike(pat, escape="\\"),
+                                  MissionRow.report.ilike(pat, escape="\\"),
+                                  MissionRow.description.ilike(pat, escape="\\")))
+        stmt = stmt.order_by(*self._order(flt)).offset(flt.offset).limit(flt.limit).options(_WITH_CREW)
+        async with self._session() as s:
+            await s.execute(text(f"SET LOCAL statement_timeout = {int(timeout_s * 1000)}"))
             return [r.to_dto() for r in (await s.scalars(stmt)).all()]
 
     async def count(self, flt: Optional[MissionFilter] = None) -> int:

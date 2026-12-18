@@ -142,6 +142,11 @@ class MissionRepositoryPort(ABC):
     async def ensure_background_indexes(self) -> None:
         """Індекси, що на великій таблиці будуються у фоні (для БД; в пам'яті не потрібні)."""
 
+    async def find_by_text(self, words: List[str], flt: MissionFilter, timeout_s: float) -> List[MissionDTO]:
+        """Спрощений пошук без Elasticsearch: кожне слово — підрядок назви, звіту чи опису (без морфології й
+        опечаток), разом із фільтрами; порядок — як у списку місій. Довше timeout_s — виняток (тайм-аут)."""
+        raise NotImplementedError
+
     async def count_up_to(self, flt: MissionFilter, cap: int) -> int:
         """count(*) за фільтром, але не більше cap: точний підрахунок на сотнях мільйонів рядків — десятки
         секунд, а для сторінок вистачає знати, чи є далі."""

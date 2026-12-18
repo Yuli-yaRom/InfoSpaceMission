@@ -144,6 +144,10 @@ def test_breakers_endpoint_and_fast_503():
         assert set(names) == {"Elasticsearch", "Redis"} and names["Redis"]["state"] == "closed"
         br = c.app.state.breakers._b["Elasticsearch"]
         br.state, br._opened_at = "open", br._clock()
+        # Пошук не чекає ES: одразу йде в БД (спрощений пошук), а схожі місії без ES — одразу 503
         r = c.get("/api/search", params={"q": "Mars"})
+        assert r.status_code == 200 and r.json()["source"] == "db"
+        mid = c.get("/api/missions", params={"limit": 1}).json()["items"][0]["id"]
+        r = c.get(f"/api/missions/{mid}/recommendations")
         assert r.status_code == 503 and "запобіжник відкрито" in r.json()["detail"]
         assert c.get("/api/cluster/breakers").json()[0]["state"] == "open"

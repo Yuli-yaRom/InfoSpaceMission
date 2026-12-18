@@ -284,7 +284,7 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
     app = FastAPI(title="InfoSpaceMission", lifespan=lifespan)
     query_service = MissionQueryService(repo, search, details_from_index=details_from_reference)
     search_service = MissionSearchService(search, search_cache, recent, ttl_seconds=SEARCH_CACHE_TTL,
-                                          filter_fallback=query_service.list_missions)
+                                          db_fallback=query_service.search_db)
     app.include_router(MissionSearchRestController(
         search_service, RecommendationService(repo, search, rec_cache)).router)
     # Backpressure для читання: понад READ_MAX_CONCURRENT читань з БД — одразу 503, а не черга без меж

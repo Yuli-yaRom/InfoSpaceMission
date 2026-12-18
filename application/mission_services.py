@@ -63,6 +63,30 @@ class MissionQueryService(MissionQueryUseCase):
     async def _index_count(self, flt: MissionFilter) -> Optional[int]:
         return await asyncio.wait_for(self._search.count_filtered(flt), self.COUNT_TIMEOUT_S)
 
+    TEXT_TIMEOUT_S = 5.0     # спрощений пошук за текстом у БД: рідкісне слово — повний перебір, тому межа
+    TEXT_MAX_WORDS = 8
+
+    async def search_db(self, text: str, flt: MissionFilter) -> Tuple[MissionPageDTO, str]:
+        """Пошук без Elasticsearch. Лише фільтри — той самий запит, що й список місій. З текстом — кожне
+        слово як підрядок назви, звіту чи опису (без морфології, опечаток і ранжування)."""
+        words = text.split()[:self.TEXT_MAX_WORDS]
+        if not words:
+            return await self.list_missions(flt), "Elasticsearch недоступний — пошук за фільтрами виконано в БД"
+        simple = "спрощений пошук у БД: точний збіг частини слова в назві, звіті чи описі, без морфології й опечаток"
+        try:
+            items = await asyncio.wait_for(self._repo.find_by_text(words, flt, self.TEXT_TIMEOUT_S),
+                                           self.TEXT_TIMEOUT_S + 2)
+        except Exception as e:  # noqa: BLE001
+            if not _is_timeout(e):
+                raise
+            log.info("Спрощений пошук «%s» у БД: за %.0f с збігів не знайдено", text, self.TEXT_TIMEOUT_S)
+            return (MissionPageDTO(total=flt.offset, items=[], total_exact=True),
+                    f"Elasticsearch недоступний — {simple}; за {self.TEXT_TIMEOUT_S:.0f} с збігів не знайдено "
+                    f"(рідкісні слова шукаються довше)")
+        more = len(items) == flt.limit
+        return (MissionPageDTO(total=flt.offset + len(items) + (1 if more else 0), items=items,
+                               total_exact=not more), f"Elasticsearch недоступний — {simple}")
+
     async def list_missions(self, flt: MissionFilter) -> MissionPageDTO:
         try:
             items = await asyncio.wait_for(self._repo.find_by_filters(flt), self.LIST_TIMEOUT_S)
@@ -250,11 +274,12 @@ class MissionSearchService(MissionSearchUseCase):
     def __init__(self, search: MissionSearchPort, cache: SearchCachePort,
                  recent: RecentQueriesPort, ttl_seconds: int = 300, keep_recent: int = 20,
                  max_concurrent: Optional[int] = None,
-                 filter_fallback: Optional[Callable[[MissionFilter], Awaitable[MissionPageDTO]]] = None):
+                 db_fallback: Optional[Callable[[str, MissionFilter],
+                                                Awaitable[Tuple[MissionPageDTO, str]]]] = None):
         self._search = search
-        # Пошук лише за фільтрами (без тексту), коли Elasticsearch недоступний, — ті самі фільтри в SQL
-        # (як список місій). Пошук за текстом без ES неможливий: 503, як і раніше
-        self._filter_fallback = filter_fallback
+        # Elasticsearch недоступний — пошук у БД (MissionQueryService.search_db): фільтри — як список місій,
+        # текст — спрощено (підрядок). Повертає сторінку і пояснення для користувача
+        self._db_fallback = db_fallback
         self._cache = cache
         self._recent = recent
         self._ttl = ttl_seconds
@@ -288,19 +313,19 @@ class MissionSearchService(MissionSearchUseCase):
             cache_available = False
             log.warning("Redis недоступний, шукаємо без кешу", exc_info=True)
         status = "HIT" if page is not None else "MISS"
-        source = "index"
+        source, note = "index", ""
         if page is None:
             try:
                 page = await self._search_limited(text, flt)
             except SearchOverloadedError:
                 raise
             except Exception as es_error:  # noqa: BLE001
-                if text.strip() or self._filter_fallback is None:
+                if self._db_fallback is None:
                     raise
-                log.warning("Elasticsearch недоступний (%s) — пошук за фільтрами беремо з БД",
-                            type(es_error).__name__)
+                log.warning("Elasticsearch недоступний (%s) — пошук «%s» виконуємо в БД",
+                            type(es_error).__name__, text.strip())
                 try:
-                    db_page = await self._filter_fallback(flt)
+                    db_page, note = await self._db_fallback(text, flt)
                 except Exception:  # noqa: BLE001 — і БД недоступна: повертаємо помилку пошуку
                     raise es_error from None
                 page = SearchPageDTO(total=db_page.total, total_exact=db_page.total_exact,
@@ -326,7 +351,8 @@ class MissionSearchService(MissionSearchUseCase):
             log.warning("Не вдалося оновити список останніх запитів", exc_info=True)
 
         return SearchResultDTO(query=text, total=page.total, total_exact=page.total_exact, items=page.items,
-                               cache=status, took_ms=took_ms, source=source, cache_available=cache_available)
+                               cache=status, took_ms=took_ms, source=source, cache_available=cache_available,
+                               note=note)
 
     async def recent(self, limit: int = 20) -> List[RecentQueryDTO]:
         try:
@@ -334,6 +360,14 @@ class MissionSearchService(MissionSearchUseCase):
         except Exception:
             log.warning("Redis недоступний, список останніх запитів порожній", exc_info=True)
             return []
+
+
+def _is_timeout(e: BaseException) -> bool:
+    """Тайм-аут запиту: asyncio або statement_timeout PostgreSQL (asyncpg QueryCanceledError)."""
+    if isinstance(e, asyncio.TimeoutError):
+        return True
+    text = f"{type(e).__name__} {e}".lower()
+    return "statement timeout" in text or "querycanceled" in text or "canceling statement" in text
 
 
 def _similarity_reason(src: MissionDTO, other: MissionDTO) -> str:

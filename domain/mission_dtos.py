@@ -437,6 +437,8 @@ class SearchResultDTO(SearchPageDTO):
     source: Literal["index", "db"] = "index"
     # False — Redis недоступний: пошук виконано без кешу (результат не збережено)
     cache_available: bool = True
+    # Пояснення для користувача, коли пошук виконано не в Elasticsearch (source="db")
+    note: str = ""
 
 
 class RecentQueryDTO(BaseModel):

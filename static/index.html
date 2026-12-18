@@ -813,15 +813,7 @@ async function runSearch() {
   const meta = $('search-meta'), box = $('search-results');
   try {
     const res = await fetch('/api/search?' + params);
-    if (!res.ok) {
-      // ES недоступний: пошук за текстом неможливий, а лише за фільтрами — працює з БД
-      if (res.status === 503 && (params.get('q') || '').trim()) {
-        meta.textContent = 'Пошук за текстом недоступний (Elasticsearch). Очистіть поле запиту — ' +
-          'пошук лише за фільтрами працює з бази даних.';
-        box.replaceChildren(); $('search-pager').hidden = true; loadRecent(); return;
-      }
-      throw new Error(await apiError(res));
-    }
+    if (!res.ok) throw new Error(await apiError(res));
     const data = await res.json();
     sTotal = data.total;
     meta.title = '';
@@ -832,7 +824,7 @@ async function runSearch() {
       el('span', {}, `${data.took_ms.toLocaleString('uk')} мс`),
       el('span', {}, `· знайдено ${totalText}`));
     if (data.source === 'db') meta.appendChild(
-      el('span', { class: 'badge miss' }, 'з БД: Elasticsearch недоступний, лише фільтри'));
+      el('span', { class: 'badge miss' }, '⚠ ' + (data.note || 'Elasticsearch недоступний — пошук виконано в БД')));
     if (data.cache_available === false) meta.appendChild(
       el('span', { class: 'badge miss' }, 'без кешу: Redis недоступний'));
     box.replaceChildren();
