@@ -40,6 +40,7 @@ class MetricsRecorder(MetricsUseCase):
         self._t0 = time.monotonic()
         self._samples: Deque[MetricSampleDTO] = deque(maxlen=self.MAX_SAMPLES)
         self._prev: Optional[Dict[str, float]] = None
+        self._prev_nodes: Dict[str, int] = {}
         self._prev_t: Optional[float] = None
         self.db_size: Optional[int] = None
         self._size_at = 0.0
@@ -132,14 +133,20 @@ class MetricsRecorder(MetricsUseCase):
             return round((cur[sum_key] - prev[sum_key]) / n, 1) if n else None
 
         s = self._gen.settings()
+        status = self._gen.status()
+        nodes_now = self._gen.node_counters()
+        # Вузол, що зараз не приймає запис, теж має бути на графіку — з нулем, а не зникати
+        node_rates = {n: round((nodes_now.get(n, 0) - self._prev_nodes.get(n, 0)) / dt, 1) if dt else 0.0
+                      for n in sorted(set(nodes_now) | set(status.parked))}
         sample = MetricSampleDTO(
             t=round(now - self._t0, 2), at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             insert_rate=rate("inserted"), update_rate=rate("updated"), delete_rate=rate("deleted"),
             sql_batch_ms=avg("sql_ms_sum", "sql_batches"), es_batch_ms=avg("es_ms_sum", "es_batches"),
             pending=int(cur["pending"]), total_rows=self._ledger.total(), db_size_bytes=self.db_size,
-            target_rate=None if s.max_speed else float(s.docs_per_second), state=self._gen.status().state,
-            generate_rate=rate("generated"), db_insert_rate=self.db_rate)
-        self._prev, self._prev_t = cur, now
+            target_rate=None if s.max_speed else float(s.docs_per_second), state=status.state,
+            generate_rate=rate("generated"), db_insert_rate=self.db_rate,
+            node_rates=node_rates, node_queued=dict(status.parked))
+        self._prev, self._prev_t, self._prev_nodes = cur, now, nodes_now
         if dt is not None:   # перша точка — лише база для різниць
             self._samples.append(sample)
         self._log_stats(cur, now, sample)

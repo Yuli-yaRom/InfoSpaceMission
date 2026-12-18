@@ -130,7 +130,8 @@ class MissionPageDTO(BaseModel):
     total: int
     items: List[MissionDTO]
     total_exact: bool = True   # False — total лише нижня межа («понад N»), див. MissionQueryService
-    total_source: str = "sql"  # звідки кількість: "elasticsearch" (точно за фільтрами) або "sql"
+    total_source: str = "sql"  # "elasticsearch" (кількість з ES) | "sql" | "elasticsearch-fallback" (БД недоступна:
+    #                            і рядки, і кількість — з ES)
 
 
 class StatsDTO(BaseModel):
@@ -169,6 +170,10 @@ class GeneratorSettingsDTO(BaseModel):
     updates_per_second: int = Field(default=0, ge=0, le=50_000)
     deletes_per_second: int = Field(default=0, ge=0, le=50_000)
     bulk_update_every_s: int = Field(default=0, ge=0, le=3600)  # 0 — вимкнено
+    # Що робити, коли черга заповнилась (буфер у пам'яті повний, бо вузол не приймає запис):
+    #   alert — лише сповістити адміністратора й пригальмувати джерело (backpressure), рішення за ним;
+    #   disk — автоматично вивантажити чергу вузла на диск; redistribute — на інші вузли (missions_overflow)
+    overflow_policy: Literal["alert", "disk", "redistribute"] = "alert"
 
 
 class GeneratorSettingsPatch(BaseModel):
@@ -180,6 +185,42 @@ class GeneratorSettingsPatch(BaseModel):
     updates_per_second: Optional[int] = Field(default=None, ge=0, le=50_000)
     deletes_per_second: Optional[int] = Field(default=None, ge=0, le=50_000)
     bulk_update_every_s: Optional[int] = Field(default=None, ge=0, le=3600)
+    overflow_policy: Optional[Literal["alert", "disk", "redistribute"]] = None
+
+
+class OverflowAlertDTO(BaseModel):
+    """Черга заповнюється: сповіщення адміністратору з вибором дії."""
+    level: str                    # warning (≥ 80 % буфера) | full (буфер повний — джерело пригальмовано)
+    used: int                     # рядків чекає в пам'яті (буфер + черги вузлів)
+    limit: int                    # buffer_limit
+    since: str                    # з якого часу
+    node: Optional[str] = None    # вузол із найбільшою чергою — до нього застосовуються дії
+    node_rows: int = 0
+    actions: List[str] = []       # доступні дії: clear | disk | redistribute
+
+
+class OverflowActionRequest(BaseModel):
+    action: Literal["clear", "disk", "redistribute"]
+    node: str
+    confirm: bool = False         # обов'язково для clear: рядки буде відкинуто назавжди
+
+
+class OverflowActionResultDTO(BaseModel):
+    action: str
+    node: str
+    rows: int                     # скільки рядків оброблено
+    message: str
+
+
+class ShutdownSummaryDTO(BaseModel):
+    """Підсумок плавної зупинки генератора."""
+    written: int                  # дописано в БД під час зупинки
+    left_in_memory: int           # не встигли — лишились у копії буфера на диску (якщо вона є)
+    journal_ok: bool              # копія буфера на диску є й пишеться
+    spilled: int = 0              # вивантажено на диск адміністратором — чекають повернення вузла
+    staged: int = 0               # у missions_overflow на воркерах
+    seconds: float = 0.0
+    timed_out: bool = False
 
 
 class GeneratorStatusDTO(BaseModel):
@@ -200,6 +241,16 @@ class GeneratorStatusDTO(BaseModel):
     # Рядки, що чекають, поки вузол знову прийме запис: вузол -> кількість (уже входять у pending).
     # Інші вузли тим часом пишуть далі (стан partial)
     parked: Dict[str, int] = {}
+    # Рядки вузла, вивантажені на диск («Вивантажити на диск») і перенесені на інші вузли в missions_overflow
+    # («Перерозподілити»): теж входять у pending, бо в основній таблиці їх ще немає
+    spilled: Dict[str, int] = {}
+    staged: Dict[str, int] = {}
+    discarded: int = 0            # рядків відкинуто адміністратором («Очистити чергу вузла»)
+    memory_pending: int = 0       # з pending — у пам'яті; саме воно обмежене buffer_limit
+    # Копія буфера на диску: True — пишеться; False — не вдається (диск заповнений, немає прав): запис іде
+    # далі з пам'яті, але падіння застосунку втратить незаписані рядки; None — копію вимкнено (без SPOOL_DIR)
+    journal_ok: Optional[bool] = None
+    overflow: Optional[OverflowAlertDTO] = None
 
 
 class ShadowReadSettingsDTO(BaseModel):
@@ -244,6 +295,10 @@ class MetricSampleDTO(BaseModel):
     db_size_bytes: Optional[int] = None
     target_rate: Optional[float] = None    # None — режим «максимум»
     state: str = "running"
+    # Запис по вузлах: рядків/с, підтверджених кожним вузлом, і скільки рядків чекає в черзі вузла.
+    # Демонстрація відмови: швидкість живих вузлів не змінюється, черга вимкненого росте
+    node_rates: Dict[str, float] = {}
+    node_queued: Dict[str, int] = {}
     generate_rate: float = 0.0             # рядків/с, які згенерувало джерело (до запису в БД)
     # Швидкість за самою БД (count за created_at) — останній замір; стосується вікна, що закінчилось
     # db_rate_lag_s с тому, тож на графіку малюється зі зсувом
@@ -310,6 +365,20 @@ class NodeHealthDTO(BaseModel):
     shards: int = 0
     error: Optional[str] = None
     since: Optional[str] = None   # коли змінився стан
+
+
+class BreakerStatusDTO(BaseModel):
+    """Запобіжник (circuit breaker) залежності — Redis або Elasticsearch."""
+    name: str
+    state: str                    # closed | open | half_open
+    failures: int = 0             # помилок підряд
+    failure_threshold: int
+    open_seconds: float
+    opened_at: Optional[str] = None
+    retry_in_s: float = 0.0       # через скільки секунд пробний запит
+    trips: int = 0                # скільки разів відкривався
+    rejected: int = 0             # запитів відхилено одразу, без очікування тайм-ауту
+    last_error: Optional[str] = None
 
 
 class ClusterEventDTO(BaseModel):

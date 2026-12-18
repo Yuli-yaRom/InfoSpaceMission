@@ -13,7 +13,9 @@ from domain.mission_dtos import RecentQueryDTO, SearchPageDTO
 
 
 def make_client(url: str) -> Redis:
-    return Redis.from_url(url, decode_responses=True)
+    # Короткі тайм-аути: кеш — не джерело даних. Якщо Redis не відповідає, краще швидко піти без кешу
+    # (а після кількох помилок запобіжник узагалі перестане до нього звертатись), ніж тримати запит
+    return Redis.from_url(url, decode_responses=True, socket_connect_timeout=1.0, socket_timeout=2.0)
 
 
 async def _delete_pattern(client: Any, pattern: str) -> int:

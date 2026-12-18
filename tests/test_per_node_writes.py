@@ -155,3 +155,34 @@ def test_restart_while_node_down_restores_queue_without_duplicates(tmp_path):
         assert len({m.id for m in repo.all()}) == generated
 
     asyncio.run(scenario())
+
+
+def test_metrics_show_per_node_rates_dead_node_zero_and_its_queue_growing():
+    """Демонстрація на захисті: швидкість живих вузлів не падає, черга вимкненого росте."""
+    from application.load_metrics import MetricsRecorder
+
+    async def scenario():
+        repo = NodeFlakyRepo()
+        gen, ledger = _generator(repo, repo.cluster, docs_per_second=3000, batch_size=300, writers=3)
+        rec = MetricsRecorder(repo, gen, ledger, interval=0.2)
+        task = asyncio.create_task(gen.run())
+        rec_task = asyncio.create_task(rec.run())
+        await asyncio.sleep(1.2)
+        before = rec.samples()[-4:]
+        repo.down = {NODE}
+        await asyncio.sleep(1.4)
+        after = rec.samples()[-3:]
+        rec_task.cancel()
+        await _drain(gen, task)
+        return before, after
+
+    def avg(samples, node):   # середнє за кілька точок: окрема точка під навантаженням CPU шумна
+        return sum(s.node_rates.get(node, 0) for s in samples) / len(samples)
+
+    before, after = asyncio.run(scenario())
+    nodes = set(before[-1].node_rates)
+    others = sorted(nodes - {NODE})
+    assert NODE in nodes and len(others) == 2 and all(avg(before, n) > 0 for n in nodes)
+    assert after[-1].node_rates[NODE] == 0 and after[-1].node_queued[NODE] > after[0].node_queued[NODE] > 0
+    for node in others:
+        assert avg(after, node) > 0.4 * avg(before, node)       # живі вузли пишуть, як і раніше

@@ -15,6 +15,8 @@
   цілком, як і без поділу за вузлами (стан retrying);
 * копія буфера лежить на диску (BufferJournalPort): після падіння застосунку незаписані пачки
   читаються звідти й дописуються (теж ідемпотентно);
+* якщо черга заповнилась (вузол довго недоступний), адміністратор отримує сповіщення й вирішує:
+  очистити чергу вузла, вивантажити її на диск або перерозподілити на інші вузли (overflow_action);
 * окремий цикл (бонус) виконує UPDATE / DELETE за id і масові UPDATE під час запису.
 """
 import asyncio
@@ -28,11 +30,14 @@ from contextlib import asynccontextmanager
 from typing import Callable, Deque, Dict, List, Optional, Tuple
 
 from adapters.outbound.reference_data import ASTRONAUTS
-from application.mission_ports import BufferJournalPort, GeneratorControlPort, WriteRouterPort
+from application.mission_ports import (
+    BufferJournalPort, GeneratorControlPort, OverflowSpillPort, OverflowStagingPort, WriteRouterPort,
+)
 from application.mission_services import MissionCommandService
 from application.write_ledger import now_iso
 from domain.mission_dtos import (
     CrewAssignmentDTO, GeneratorSettingsDTO, GeneratorSettingsPatch, GeneratorStatusDTO, MissionDTO, MissionFilter,
+    OverflowActionResultDTO, OverflowAlertDTO, ShutdownSummaryDTO,
 )
 
 log = logging.getLogger(__name__)
@@ -90,14 +95,20 @@ class _Batch:
 
 class _Group:
     """Частина пачки, що належить одному вузлу."""
-    __slots__ = ("rows", "batch")
+    __slots__ = ("rows", "batch", "node")
 
-    def __init__(self, rows: List[MissionDTO], batch: _Batch):
+    def __init__(self, rows: List[MissionDTO], batch: _Batch, node: str = ""):
         self.rows = rows
         self.batch = batch
+        self.node = node
 
 
 ALL_NODES = "БД"   # вузол «уся БД»: без WriteRouterPort пачка пишеться цілком
+
+
+def _n(x: int) -> str:
+    """12 345 — число з пробілами між тисячами (для повідомлень)."""
+    return f"{x:,}".replace(",", " ")
 
 
 class _IdPool:
@@ -141,8 +152,11 @@ class FakeGeneratorAdapter(GeneratorControlPort):
 
     def __init__(self, commands: MissionCommandService, settings: Optional[GeneratorSettingsDTO] = None,
                  buffer_limit: int = 100_000, retry_max_s: float = 5.0,
-                 journal: Optional[BufferJournalPort] = None, router: Optional[WriteRouterPort] = None):
+                 journal: Optional[BufferJournalPort] = None, router: Optional[WriteRouterPort] = None,
+                 spill: Optional[OverflowSpillPort] = None, staging: Optional[OverflowStagingPort] = None):
         self._cmd = commands
+        self._spill = spill          # «Вивантажити на диск» (None — дія недоступна)
+        self._staging = staging      # «Перерозподілити на інші вузли» (None — дія недоступна)
         self._router = router
         self._s = settings or GeneratorSettingsDTO()
         self.buffer_limit = buffer_limit
@@ -159,6 +173,7 @@ class FakeGeneratorAdapter(GeneratorControlPort):
         # Лічильники (кумулятивні; MetricsRecorder рахує різниці між знімками)
         self.generated = 0
         self.inserted = 0
+        self.inserted_by_node: Dict[str, int] = {}   # підтверджено записаних — окремо по вузлах
         self.updated = 0
         self.deleted = 0
         self.bulk_updates = 0
@@ -179,7 +194,21 @@ class FakeGeneratorAdapter(GeneratorControlPort):
         self._parked_rows: Dict[str, int] = {}
         self._parked_since: Dict[str, float] = {}
         self._drainers: Dict[str, asyncio.Task] = {}
+        self._node_locks: Dict[str, asyncio.Lock] = {}
         self._nodes_seen: set = set()
+        # Рядки вузла поза пам'яттю: вивантажені на диск (вузол -> [(ключ файлу, рядків)]) і перенесені
+        # в missions_overflow на інших воркерах (вузол -> рядків)
+        self._spilled: Dict[str, Deque[Tuple[str, int]]] = {}
+        self._spilled_rows: Dict[str, int] = {}
+        self._staged_rows: Dict[str, int] = {}
+        self.discarded = 0
+        self._overflow_level: Optional[str] = None
+        self._overflow_since: Optional[float] = None
+        self._overflow_since_iso: Optional[str] = None
+        self._overflow_full_told = False
+        self._auto_task: Optional[asyncio.Task] = None
+        self._auto_at = 0.0
+        self._stopping = False                          # плавна зупинка: нові рядки не генеруються
 
         self._gate: Optional[asyncio.Event] = None      # закрито — нові операції з БД чекають
         self._work: Optional[asyncio.Event] = None      # у буфері з'явилась пачка
@@ -199,8 +228,15 @@ class FakeGeneratorAdapter(GeneratorControlPort):
         return self._s
 
     @property
-    def pending(self) -> int:
+    def memory_pending(self) -> int:
+        """Рядки, що чекають у пам'яті (буфер, у роботі, черги вузлів): саме вони обмежені buffer_limit."""
         return self._queued_rows + self._in_flight_rows + sum(self._parked_rows.values())
+
+    @property
+    def pending(self) -> int:
+        """Усе, чого ще немає в основній таблиці: пам'ять + вивантажене на диск + missions_overflow.
+        Інваріант: згенеровано = записано + pending + відкинуто адміністратором."""
+        return self.memory_pending + sum(self._spilled_rows.values()) + sum(self._staged_rows.values())
 
     @property
     def state(self) -> str:
@@ -221,7 +257,10 @@ class FakeGeneratorAdapter(GeneratorControlPort):
             updated=self.updated, deleted=self.deleted, bulk_updates=self.bulk_updates,
             es_failures=self._cmd.es_failures, last_error=self._last_error,
             last_error_at=self._last_error_at, retrying_since=self._retrying_since_iso,
-            parked=dict(self._parked_rows))
+            parked=dict(self._parked_rows), spilled={k: v for k, v in self._spilled_rows.items() if v},
+            staged={k: v for k, v in self._staged_rows.items() if v}, discarded=self.discarded,
+            memory_pending=self.memory_pending, overflow=self._overflow_status(),
+            journal_ok=None if self._journal is None else not self._journal_failed)
 
     def forget_ids(self) -> None:
         self._ids.clear()
@@ -234,6 +273,9 @@ class FakeGeneratorAdapter(GeneratorControlPort):
 
     def batch_latencies_since(self, t_monotonic: float) -> List[float]:
         return [ms for t, ms in self.batch_latencies if t >= t_monotonic]
+
+    def node_counters(self) -> Dict[str, int]:
+        return dict(self.inserted_by_node)
 
     # ---------- Пауза записів на час точного підрахунку ----------
     @asynccontextmanager
@@ -262,6 +304,32 @@ class FakeGeneratorAdapter(GeneratorControlPort):
         finally:
             self._hold_deletes -= 1
 
+    # ---------- Плавна зупинка ----------
+    async def shutdown(self, timeout: float) -> ShutdownSummaryDTO:
+        """Зупинка застосунку (SIGTERM): джерело більше не генерує рядків, а записувачі й черги вузлів
+        дописують те, що вже в пам'яті, — не довше timeout секунд. Що не встигло, лишається в копії
+        буфера на диску (дописується після старту), вивантажене на диск і missions_overflow — там само."""
+        self._stopping = True
+        start, written0 = time.monotonic(), self.inserted
+        left0 = self.memory_pending
+        if left0:
+            log.info("Зупинка: дописуємо %d рядків із пам'яті (не довше %.0f с)", left0, timeout)
+        while self.memory_pending > 0 and time.monotonic() - start < timeout:
+            await asyncio.sleep(0.05)
+        left = self.memory_pending
+        journal_ok = self._journal is not None and not self._journal_failed
+        res = ShutdownSummaryDTO(written=self.inserted - written0, left_in_memory=left, journal_ok=journal_ok,
+                                 spilled=sum(self._spilled_rows.values()), staged=sum(self._staged_rows.values()),
+                                 seconds=round(time.monotonic() - start, 1), timed_out=left > 0)
+        extra = (f"; вивантажено на диск {res.spilled}" if res.spilled else "") + \
+                (f"; у missions_overflow {res.staged}" if res.staged else "")
+        if left and not journal_ok:
+            log.error("Зупинка за %.1f с: дописано %d, лишилось %d рядків БЕЗ копії на диску — їх буде втрачено%s",
+                      res.seconds, res.written, left, extra)
+        else:
+            log.info("Зупинка за %.1f с: дописано %d, лишилось на диску %d%s", res.seconds, res.written, left, extra)
+        return res
+
     # ---------- Робочі цикли ----------
     def _ensure_events(self) -> None:
         if self._gate is None:
@@ -274,10 +342,12 @@ class FakeGeneratorAdapter(GeneratorControlPort):
         self._ensure_events()
         self.restore()
         mod_task = asyncio.create_task(self._modifier_loop())
+        recover_task = asyncio.create_task(self._recover_overflow())
         try:
             await self._producer_loop()
         finally:
             mod_task.cancel()
+            recover_task.cancel()
             for t in [*self._writers.values(), *self._drainers.values()]:
                 t.cancel()
 
@@ -309,13 +379,18 @@ class FakeGeneratorAdapter(GeneratorControlPort):
                 batch.key = self._journal.new_key()
                 rows = batch.rows
             self._journal.append(batch.key, rows)
-            self._journal_failed = False
         except OSError as e:   # напр. диск заповнений: пишемо далі, але попереджаємо
             if not self._journal_failed:
                 self._journal_failed = True
                 self.on_event("warn", f"Буфер не зберігається на диск ({e}) — падіння застосунку "
                                       f"призведе до втрати незаписаних рядків")
                 log.error("Буфер генератора не зберігається на диск: %s — ризик втрати незаписаних рядків", e)
+            return
+        if self._journal_failed:
+            self._journal_failed = False
+            self.on_event("ok", "Копія буфера на диску знову пишеться (пачки, що були в пам'яті під час збою, "
+                                "копії не мають, доки не запишуться)")
+            log.info("Буфер генератора знову зберігається на диск")
 
     def _forget(self, batch: _Batch) -> None:
         if self._journal is None or batch.key is None:
@@ -336,6 +411,10 @@ class FakeGeneratorAdapter(GeneratorControlPort):
         last = time.monotonic()
         while True:
             self._sync_writers()
+            self._check_overflow()
+            if self._stopping:   # плавна зупинка: записувачі працюють далі, нових рядків немає
+                await asyncio.sleep(self.TICK)
+                continue
             s = self._s
             if s.max_speed:
                 # Тримаємо в буфері ~2 пачки на записувача: БД завжди має роботу,
@@ -343,8 +422,8 @@ class FakeGeneratorAdapter(GeneratorControlPort):
                 target = min(self.buffer_limit, 2 * s.writers * s.batch_size)
                 # Дозаповнюємо буфер один раз за ітерацію і повертаємось до перевірки налаштувань
                 # (якщо записувачі встигають за генерацією, безумовний цикл тут ніколи б не завершився)
-                for _ in range(max(1, (target - self.pending) // s.batch_size)):
-                    if self.pending + s.batch_size > target and self.pending > 0:
+                for _ in range(max(1, (target - self.memory_pending) // s.batch_size)):
+                    if self.memory_pending + s.batch_size > target and self.memory_pending > 0:
                         break
                     self._enqueue(s.batch_size, s.batch_size)
                     await asyncio.sleep(0)  # генерація займає CPU — не блокуємо HTTP-запити
@@ -364,13 +443,15 @@ class FakeGeneratorAdapter(GeneratorControlPort):
                 last = now
                 n = int(carry)
                 carry -= n
-                room = max(0, self.buffer_limit - self.pending)
+                room = max(0, self.buffer_limit - self.memory_pending)
                 if n > room:  # буфер повний (БД не встигає або недоступна) — пригальмовуємо джерело
                     n, carry = room, 0.0
                 if n:
                     self._enqueue(n, s.batch_size)
 
     def _enqueue(self, n: int, batch_size: int) -> None:
+        if self._stopping:   # зупинка почалась, поки продюсер чекав
+            return
         # Дозаповнюємо останню пачку, якщо записувачі її ще не взяли (менше дрібних пачок)
         if self._queue and len(self._queue[-1].rows) < batch_size and not self._queue[-1].restored:
             last = self._queue[-1]
@@ -419,13 +500,17 @@ class FakeGeneratorAdapter(GeneratorControlPort):
                 batch.unresolved = 0
 
     def _backoff(self, attempts: int) -> float:
-        return min(self._retry_max_s, 0.5 * 2 ** min(attempts - 1, 4))
+        """Пауза перед повтором: 0,5 → 1 → 2 → 4 → 5 с (не більше retry_max_s) з випадковою складовою
+        (jitter, 50–100 % паузи). Без неї записувачі й черги вузлів, що впали разом, повторювали б
+        запис синхронно й після повернення вузла били б у нього одночасно."""
+        base = min(self._retry_max_s, 0.5 * 2 ** min(attempts - 1, 4))
+        return base * random.uniform(0.5, 1.0)
 
     async def _write_batch(self, idx: int, batch: _Batch) -> None:
         groups = await self._split_by_node(idx, batch)
         batch.outstanding = len(groups)
         # Частини пишуться паралельно: повільний чи недоступний вузол не затримує інші
-        await asyncio.gather(*(self._write_group(node, _Group(rows, batch)) for node, rows in groups.items()))
+        await asyncio.gather(*(self._write_group(node, _Group(rows, batch, node)) for node, rows in groups.items()))
 
     async def _split_by_node(self, idx: int, batch: _Batch) -> Dict[str, List[MissionDTO]]:
         if self._router is None:
@@ -496,11 +581,11 @@ class FakeGeneratorAdapter(GeneratorControlPort):
     def _park(self, node: str, group: _Group, error: Optional[Exception]) -> None:
         self._resolve(group)
         first = node not in self._parked
-        self._parked.setdefault(node, deque()).append(group)
-        self._parked_rows[node] = self._parked_rows.get(node, 0) + len(group.rows)
+        self._ensure_parked(node)
+        self._parked[node].append(group)
+        self._parked_rows[node] += len(group.rows)
         if not first:
             return
-        self._parked_since[node] = time.monotonic()
         if node == ALL_NODES:
             self.on_event("warn", f"Запис у БД не вдається — пачки тримаються в буфері й повторюються. "
                                   f"Помилка: {self._last_error}")
@@ -508,18 +593,57 @@ class FakeGeneratorAdapter(GeneratorControlPort):
             self.on_event("warn", f"Вузол {node} не приймає запис — його рядки чекають у черзі й "
                                   f"повторюються, інші вузли пишуть далі. Помилка: {self._last_error}")
         log.warning("Генератор: %s не приймає запис, %d рядків у черзі: %s", node, len(group.rows), self._last_error)
+
+    def _ensure_parked(self, node: str) -> None:
+        """Вузол «припарковано»: нові рядки вузла йдуть у його чергу, окремий цикл дописує все, що чекає вузла."""
+        if node in self._parked:
+            return
+        self._parked[node] = deque()
+        self._parked_rows[node] = 0
+        self._parked_since[node] = time.monotonic()
         if self._retrying_since is None:
             self._retrying_since = time.monotonic()
-            self._retrying_since_iso = self._last_error_at
+            self._retrying_since_iso = self._last_error_at or now_iso()
         self._drainers[node] = asyncio.create_task(self._drain(node))
 
+    def _lock(self, node: str) -> asyncio.Lock:
+        """Одна операція з чергою вузла за раз: дописування черги або дія адміністратора."""
+        lock = self._node_locks.get(node)
+        if lock is None:
+            lock = self._node_locks[node] = asyncio.Lock()
+        return lock
+
+    def _waiting_for(self, node: str) -> bool:
+        return bool(self._parked.get(node)) or bool(self._spilled_rows.get(node)) or bool(self._staged_rows.get(node))
+
     async def _drain(self, node: str) -> None:
-        """Повторює запис черги вузла, поки він не прийме; потім дописує решту черги (ідемпотентно).
-        Сусідні частини об'єднуються до batch_size рядків — менше запитів після довгої відмови."""
-        queue = self._parked[node]
+        """Повторює запис черги вузла, поки він не прийме; потім дописує все, що чекає цього вузла:
+        чергу в пам'яті, вивантажене на диск і перенесене в missions_overflow (усе ідемпотентно)."""
         attempts, written = 1, 0
-        while queue:
+        while self._waiting_for(node):
             await asyncio.sleep(self._backoff(attempts) if attempts else 0)
+            await self._gate.wait()
+            async with self._lock(node):
+                if node not in self._parked:     # чергу очищено, поки чекали
+                    return
+                self._active += 1
+                try:
+                    n = await self._drain_step(node)
+                except Exception as e:  # noqa: BLE001 — вузол ще не приймає: повтор із паузою
+                    attempts += 1
+                    self._record_error(e)
+                    continue
+                finally:
+                    self._active -= 1
+            attempts = 0
+            written += n
+        # Більше нічого не чекає (між перевіркою й видаленням немає await — нові частини сюди не потраплять)
+        self._unpark(node, written)
+
+    async def _drain_step(self, node: str) -> int:
+        queue = self._parked[node]
+        if queue:
+            # Сусідні частини об'єднуються до batch_size рядків — менше запитів після довгої відмови
             take = [queue[0]]
             n = len(queue[0].rows)
             for g in itertools.islice(queue, 1, None):
@@ -528,40 +652,255 @@ class FakeGeneratorAdapter(GeneratorControlPort):
                 take.append(g)
                 n += len(g.rows)
             rows = [m for g in take for m in g.rows]
-            await self._gate.wait()
-            self._active += 1
-            try:
-                timing = await self._cmd.ingest(rows, idempotent=True, index=self._s.index_search,
-                                                restored=take[0].batch.restored)
-            except Exception as e:  # noqa: BLE001
-                attempts += 1
-                self._record_error(e)
-                continue
-            finally:
-                self._active -= 1
-            attempts = 0
+            timing = await self._cmd.ingest(rows, idempotent=True, index=self._s.index_search,
+                                            restored=take[0].batch.restored)
             for _ in take:
                 queue.popleft()
             self._parked_rows[node] -= n
-            written += n
             self._written(take, timing)
-        # Черга порожня (між перевіркою й видаленням немає await — нові частини сюди вже не потраплять)
-        del self._parked[node], self._parked_rows[node], self._drainers[node]
+            return n
+        if self._spilled_rows.get(node):
+            key, n = self._spilled[node][0]
+            rows = await asyncio.to_thread(self._spill.load, node, key)
+            # restored=True: у лічильник рядків ідуть лише справді додані (повтор після обриву — без дублікатів)
+            timing = await self._cmd.ingest(rows, idempotent=True, index=self._s.index_search, restored=True)
+            self._spilled[node].popleft()
+            self._spilled_rows[node] -= n
+            self._written_rows(node, rows, timing)
+            try:
+                self._spill.remove(node, key)
+            except OSError as e:   # файл лишиться й буде повторений після перезапуску — без дублікатів
+                log.warning("Не вдалося видалити вивантажений файл %s: %s", key, e)
+            return n
+        holder, rows = await self._staging.take(node, self._s.batch_size)
+        if not rows:            # лічильник застарів (напр. рядки перенесено до перезапуску)
+            self._staged_rows[node] = 0
+            return 0
+        timing = await self._cmd.ingest(rows, idempotent=True, index=self._s.index_search, restored=True)
+        await self._staging.remove(holder, [m.id for m in rows])
+        self._staged_rows[node] = max(0, self._staged_rows[node] - len(rows))
+        self._written_rows(node, rows, timing)
+        return len(rows)
+
+    def _unpark(self, node: str, written: int, cleared: int = 0) -> None:
+        del self._parked[node], self._parked_rows[node]
+        self._drainers.pop(node, None)
+        self._spilled.pop(node, None)
+        self._spilled_rows.pop(node, None)
+        self._staged_rows.pop(node, None)
         down = time.monotonic() - self._parked_since.pop(node)
-        if node == ALL_NODES:
+        if cleared:
+            self.on_event("warn", f"Чергу вузла {node} очищено адміністратором: відкинуто "
+                                  f"{cleared:,} рядків".replace(",", " "))
+        elif node == ALL_NODES:
             self.on_event("ok", f"Запис відновлено через {down:.0f} с; у буфері лишилось "
                                 f"{self.pending:,} рядків — дописуються".replace(",", " "))
         else:
             rows = f"{written:,}".replace(",", " ")
             self.on_event("ok", f"Вузол {node} знову приймає запис: {rows} рядків із черги дописано, "
                                 f"відмова тривала {down:.0f} с")
-        log.info("Генератор: черга %s дописана (%d рядків за %.0f с)", node, written, down)
+        log.info("Генератор: черга %s завершена (дописано %d, відкинуто %d, %.0f с)", node, written, cleared, down)
         if not self._parked and not self._failing:
             self._retrying_since = self._retrying_since_iso = None
+
+    def _written_rows(self, node: str, rows: List[MissionDTO], timing) -> None:
+        """Записано рядки, що чекали вузла на диску чи в missions_overflow (їх уже немає в пачках буфера)."""
+        self.inserted += len(rows)
+        self.inserted_by_node[node] = self.inserted_by_node.get(node, 0) + len(rows)
+        self._ids.add([m.id for m in rows])
+        self.sql_ms_sum += timing.sql_ms
+        self.sql_batches += 1
+        self.batch_latencies.append((time.monotonic(), timing.sql_ms))
+        if timing.es_ms is not None:
+            self.es_ms_sum += timing.es_ms
+            self.es_batches += 1
+
+    # ---------- Переповнення черги: сповіщення адміністратору й три дії ----------
+    WARN_AT = 0.8       # частка buffer_limit: сповіщення «черга заповнюється»
+    FULL_AT = 0.98      # «черга повна»: джерело вже пригальмовано
+    CLEAR_AT = 0.6      # сповіщення знімається лише нижче цієї частки — без «мигання» біля 80 %
+    AUTO_EVERY_S = 5.0  # автоматична дія (політика disk / redistribute) — не частіше
+
+    def _overflow_node(self) -> Tuple[Optional[str], int]:
+        if not self._parked_rows:
+            return None, 0
+        node = max(self._parked_rows, key=lambda n: self._parked_rows[n])
+        return node, self._parked_rows[node]
+
+    def _actions_for(self, node: Optional[str]) -> List[str]:
+        if node is None or node not in self._parked:
+            return []
+        out = ["clear"]
+        if self._spill is not None:
+            out.append("disk")
+        if self._staging is not None and node != ALL_NODES:
+            out.append("redistribute")
+        return out
+
+    def _check_overflow(self) -> None:
+        used, limit = self.memory_pending, self.buffer_limit
+        level = "full" if used >= limit * self.FULL_AT else "warning" if used >= limit * self.WARN_AT else None
+        if level is None and self._overflow_level is not None and used >= limit * self.CLEAR_AT:
+            level = "warning"
+        prev = self._overflow_level
+        if level != prev:
+            node, rows = self._overflow_node()
+            where = (f": вузол {node} не приймає запис, у його черзі {_n(rows)} рядків" if node
+                     else ": координатор недоступний або БД не встигає за джерелом")
+            if level is None:
+                self.on_event("ok", "Черга звільнилась — переповнення немає")
+                self._overflow_since = self._overflow_since_iso = None
+                self._overflow_full_told = False
+            elif level == "warning" and prev is None:
+                self.on_event("warn", f"Черга заповнена на {used * 100 // limit} %{where}. Можна очистити чергу "
+                                      f"вузла, вивантажити її на диск або перерозподілити на інші вузли")
+                log.warning("Черга генератора заповнена на %d %%%s", used * 100 // limit, where)
+            elif level == "full" and not self._overflow_full_told:   # раз за епізод
+                self._overflow_full_told = True
+                self.on_event("warn", f"Черга повна ({_n(used)} з {_n(limit)} рядків){where}. Джерело пригальмовано "
+                                      f"(backpressure). Потрібне рішення адміністратора: очистити чергу, "
+                                      f"вивантажити на диск або перерозподілити на інші вузли")
+                log.error("Черга генератора повна: %d з %d рядків%s", used, limit, where)
+            if level is not None and self._overflow_since is None:
+                self._overflow_since, self._overflow_since_iso = time.monotonic(), now_iso()
+            self._overflow_level = level
+        policy = self._s.overflow_policy
+        if level == "full" and policy != "alert" and (self._auto_task is None or self._auto_task.done()) \
+                and time.monotonic() - self._auto_at >= self.AUTO_EVERY_S:
+            node, _ = self._overflow_node()
+            action = "disk" if policy == "disk" else "redistribute"
+            if node is not None and action in self._actions_for(node):
+                self._auto_at = time.monotonic()
+                self._auto_task = asyncio.create_task(self._auto_action(action, node))
+
+    async def _auto_action(self, action: str, node: str) -> None:
+        try:
+            res = await self.overflow_action(action, node)
+            self.on_event("info", f"Автоматично (політика «{self._s.overflow_policy}»): {res.message}")
+        except Exception as e:  # noqa: BLE001 — лишаються backpressure і сповіщення
+            self.on_event("warn", f"Автоматична дія «{action}» для {node} не вдалася: {e}")
+
+    def _overflow_status(self) -> Optional[OverflowAlertDTO]:
+        if self._overflow_level is None:
+            return None
+        node, rows = self._overflow_node()
+        return OverflowAlertDTO(level=self._overflow_level, used=self.memory_pending, limit=self.buffer_limit,
+                                since=self._overflow_since_iso or now_iso(), node=node, node_rows=rows,
+                                actions=self._actions_for(node))
+
+    async def overflow_action(self, action: str, node: str, confirm: bool = False) -> OverflowActionResultDTO:
+        """Рішення адміністратора щодо черги вузла, який не приймає запис:
+        clear — відкинути все, що чекає цього вузла в пам'яті й на диску, назавжди; потрібне confirm;
+        disk — перенести чергу з пам'яті у файли: інші вузли знову пишуть на повній швидкості, а рядки
+               дописуються з диска, коли вузол повернеться;
+        redistribute — перенести чергу в missions_overflow на інших воркерах (див. overflow_staging.py)."""
+        if node not in self._parked:
+            raise LookupError(f"Черги вузла {node} немає — він приймає запис")
+        if action not in self._actions_for(node):
+            raise ValueError(f"Дія «{action}» для {node} недоступна (немає теки на диску або інших вузлів)")
+        if action == "clear" and not confirm:
+            raise PermissionError("Очищення черги відкидає рядки назавжди — підтвердьте (confirm=true)")
+        async with self._lock(node):
+            if node not in self._parked:     # поки чекали, вузол повернувся й чергу дописано
+                raise LookupError(f"Черги вузла {node} вже немає — її дописано")
+            groups = list(self._parked[node])
+            rows = [m for g in groups for m in g.rows]
+            if action == "clear":
+                return self._clear(node, groups, rows)
+            if not rows:
+                raise LookupError(f"У пам'яті немає рядків вузла {node}")
+            if action == "disk":
+                key = await asyncio.to_thread(self._spill.save, node, rows)
+                self._spilled.setdefault(node, deque()).append((key, len(rows)))
+                self._spilled_rows[node] = self._spilled_rows.get(node, 0) + len(rows)
+                msg = (f"Чергу вузла {node} вивантажено на диск: {_n(len(rows))} рядків. Пам'ять звільнено — інші "
+                       f"вузли пишуть далі; рядки допишуться з диска, коли вузол повернеться")
+            else:
+                holder = await self._staging.stage(node, rows)
+                if self._s.index_search:
+                    await self._cmd.index_only(rows)    # пошук знаходить їх уже зараз
+                self._staged_rows[node] = self._staged_rows.get(node, 0) + len(rows)
+                msg = (f"Чергу вузла {node} перенесено на {holder} (missions_overflow): {_n(len(rows))} рядків. "
+                       f"Пошук їх знаходить; у свій шард вони перейдуть, коли вузол повернеться")
+            self._release(node, groups)
+        self.on_event("info", msg)
+        log.warning("Генератор: %s", msg)
+        return OverflowActionResultDTO(action=action, node=node, rows=len(rows), message=msg)
+
+    def _release(self, node: str, groups: List[_Group]) -> None:
+        """Частини більше не в пам'яті (на диску, в missions_overflow або відкинуті): копії пачок, усі
+        частини яких оброблено, видаляються з буфера на диску."""
+        q = self._parked[node]
+        for g in groups:
+            q.popleft()
+            self._parked_rows[node] -= len(g.rows)
+            g.batch.outstanding -= 1
+            if g.batch.outstanding == 0:
+                self._forget(g.batch)
+        if self._space is not None:
+            self._space.set()
+
+    def _clear(self, node: str, groups: List[_Group], rows: List[MissionDTO]) -> OverflowActionResultDTO:
+        self._release(node, groups)
+        n = len(rows)
+        for key, k in self._spilled.get(node, ()):
+            try:
+                self._spill.remove(node, key)
+            except OSError as e:
+                log.warning("Не вдалося видалити вивантажений файл %s: %s", key, e)
+            n += k
+        self._spilled.pop(node, None)
+        self._spilled_rows.pop(node, None)
+        self.discarded += n
+        msg = f"Чергу вузла {node} очищено: відкинуто {n:,} рядків".replace(",", " ")
+        log.warning("Генератор: %s (рішення адміністратора)", msg)
+        if not self._staged_rows.get(node):
+            task = self._drainers.get(node)
+            if task is not None:
+                task.cancel()
+            self._unpark(node, 0, cleared=n)
+        else:
+            self.on_event("warn", msg + "; рядки, перенесені в missions_overflow, лишаються й допишуться")
+        return OverflowActionResultDTO(action="clear", node=node, rows=n, message=msg)
+
+    async def _recover_overflow(self) -> None:
+        """Після перезапуску: рядки, вивантажені попереднім запуском на диск або в missions_overflow."""
+        if self._spill is not None:
+            try:
+                files = self._spill.list()
+            except OSError as e:
+                files = []
+                self.on_event("warn", f"Не вдалося прочитати вивантажені на диск черги: {e}")
+            for node, key, n in files:
+                self._ensure_parked(node)
+                self._spilled.setdefault(node, deque()).append((key, n))
+                self._spilled_rows[node] = self._spilled_rows.get(node, 0) + n
+                self.generated += n
+            if files:
+                total = f"{sum(f[2] for f in files):,}".replace(",", " ")
+                self.on_event("ok", f"Після перезапуску знайдено {total} рядків, вивантажених на диск — дописуються")
+        if self._staging is None:
+            return
+        while True:
+            try:
+                counts = await self._staging.counts()
+                break
+            except Exception as e:  # noqa: BLE001 — воркери ще стартують
+                log.info("missions_overflow поки недоступна (%s) — повторимо за 10 с", type(e).__name__)
+                await asyncio.sleep(10)
+        for node, n in counts.items():
+            if n and not self._staged_rows.get(node):
+                self._ensure_parked(node)
+                self._staged_rows[node] = n
+                self.generated += n
+        if any(counts.values()):
+            total = f"{sum(counts.values()):,}".replace(",", " ")
+            self.on_event("ok", f"У missions_overflow на воркерах чекають {total} рядків — перейдуть у свої шарди")
 
     def _written(self, groups: List[_Group], timing) -> None:
         for g in groups:
             self.inserted += len(g.rows)
+            self.inserted_by_node[g.node] = self.inserted_by_node.get(g.node, 0) + len(g.rows)
             self._ids.add([m.id for m in g.rows])
             g.batch.outstanding -= 1
             if g.batch.outstanding == 0:   # усі частини пачки записані — копія на диску більше не потрібна
@@ -579,6 +918,8 @@ class FakeGeneratorAdapter(GeneratorControlPort):
         last_bulk = time.monotonic()
         while True:
             await asyncio.sleep(self.MOD_TICK)
+            if self._stopping:
+                continue
             s = self._s
             carry_u += s.updates_per_second * self.MOD_TICK
             carry_d += s.deletes_per_second * self.MOD_TICK

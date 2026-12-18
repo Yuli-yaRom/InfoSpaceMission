@@ -80,6 +80,15 @@
   .state.paused { color:var(--muted); background:var(--line); }
   .state.partial { color:var(--warn); background:color-mix(in srgb, var(--warn) 14%, transparent); }
   .state.retrying, .state.down { color:var(--err); background:color-mix(in srgb, var(--err) 14%, transparent); }
+  /* Сповіщення про переповнення черги — у шапці й на вкладці «Відмовостійкість» */
+  .overflow-banner { display:flex; align-items:center; gap:10px; flex-wrap:wrap; padding:8px 14px; margin:0 0 10px;
+                     border-radius:8px; border:1px solid var(--warn);
+                     background:color-mix(in srgb, var(--warn) 12%, transparent); color:var(--text); }
+  .overflow-banner.full { border-color:var(--err); background:color-mix(in srgb, var(--err) 12%, transparent); }
+  .overflow-banner b { color:var(--warn); }
+  .overflow-banner.full b { color:var(--err); }
+  .overflow-banner .actions { display:flex; gap:6px; flex-wrap:wrap; margin-left:auto; }
+  .overflow-banner[hidden] { display:none; }
   .kv { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:10px; margin:10px 0; }
   .kv div { background:var(--bg); border-radius:6px; padding:8px 10px; }
   .kv b { display:block; font-size:18px; font-variant-numeric:tabular-nums; }
@@ -127,6 +136,14 @@
     <div class="stat"><span id="stat-state" class="state paused">–</span><span id="stat-pending">генератор</span></div>
   </div>
 </header>
+<div class="overflow-banner full" id="journal-header" hidden role="alert">
+  <span><b>Копія буфера на диску недоступна</b> — запис у БД триває з пам'яті, але падіння застосунку
+    втратить ще не записані рядки. Перевірте місце на диску й права на теку SPOOL_DIR.</span>
+</div>
+<div class="overflow-banner" id="overflow-header" hidden role="alert">
+  <span id="overflow-header-text"></span>
+  <div class="actions"><button class="btn secondary" id="overflow-goto">Вирішити на вкладці «Відмовостійкість»</button></div>
+</div>
 
 <!-- Спільний каркас. Щоб додати сторінку: 1) кнопка в <nav> з data-tab="id"; 2) <section class="page" id="tab-id"> нижче. -->
 <nav id="tabs">
@@ -472,6 +489,14 @@ docker compose exec citus-coordinator psql -U space -c "TRUNCATE missions"</code
   </section>
 
   <section class="page" id="tab-resilience">
+    <div class="overflow-banner" id="overflow-res" hidden role="alert">
+      <span id="overflow-res-text"></span>
+      <div class="actions">
+        <button class="btn secondary" data-overflow="disk" title="Перенести чергу вузла з пам'яті у файли: інші вузли знову пишуть на повній швидкості; рядки допишуться з диска, коли вузол повернеться">Вивантажити на диск</button>
+        <button class="btn secondary" data-overflow="redistribute" title="Записати рядки у тимчасову таблицю missions_overflow на живих воркерах (і проіндексувати для пошуку); у свій шард вони перейдуть, коли вузол повернеться">Перерозподілити на інші вузли</button>
+        <button class="btn secondary" data-overflow="clear" style="color:var(--err);border-color:var(--err)" title="Відкинути рядки, що чекають вузла, назавжди">Очистити чергу вузла</button>
+      </div>
+    </div>
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
         <h3 style="margin:0">Вузли кластера</h3>
@@ -484,6 +509,39 @@ docker compose exec citus-coordinator psql -U space -c "TRUNCATE missions"</code
         </table>
       </div>
       <div class="kv" id="res-gen"></div>
+      <p class="hint" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        Коли черга заповнена:
+        <select id="overflow-policy">
+          <option value="alert">сповістити й пригальмувати джерело (рішення за адміністратором)</option>
+          <option value="disk">автоматично вивантажувати чергу вузла на диск</option>
+          <option value="redistribute">автоматично перерозподіляти на інші вузли</option>
+        </select>
+      </p>
+    </div>
+
+    <div class="card">
+      <h3 style="margin:0 0 8px">Запис по вузлах</h3>
+      <p class="chart-sub">Скільки рядків/с підтверджує кожен вузол і скільки рядків чекає в черзі вузла. Вимкніть
+        воркер: його лінія падає до нуля, а черга росте; лінії інших вузлів лишаються на тому ж рівні — вони
+        пишуть, як і раніше. Після повернення вузла черга дописується (сплеск його лінії) і спадає до нуля.</p>
+      <div class="chart-title">Записано рядків/с по вузлах</div>
+      <div id="chart-node-rate"></div>
+      <div class="chart-title">У черзі вузла, рядків</div>
+      <div id="chart-node-queue"></div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin:0 0 8px">Запобіжники (circuit breaker)</h3>
+      <div class="table-wrap">
+        <table class="static">
+          <thead><tr><th>Залежність</th><th>Стан</th><th class="num">Помилок підряд</th><th class="num">Відкривався</th><th class="num">Відхилено одразу</th><th>Пробний запит</th><th>Остання помилка</th></tr></thead>
+          <tbody id="breaker-rows"></tbody>
+        </table>
+      </div>
+      <p class="hint">Після кількох помилок підряд залежність вважається недоступною: запити до неї не чекають
+        тайм-ауту, а одразу йдуть без неї (пошук — без кешу Redis; запис — без індексації, вона наздожене пізніше;
+        пошук при відкритому запобіжнику Elasticsearch — одразу 503 з поясненням). Через кілька секунд один пробний
+        запит перевіряє, чи залежність повернулась.</p>
     </div>
 
     <div class="card">
@@ -549,8 +607,13 @@ async function loadMissions() {
     const pages = Math.max(1, Math.ceil(total / PAGE));
     $('page-info').textContent = `${from}–${Math.min(offset + PAGE, total)} з ${more ? 'понад ' : ''}${total.toLocaleString('uk')}` +
       ` · сторінка ${(Math.floor(offset / PAGE) + 1).toLocaleString('uk')} з ${more ? 'понад ' : ''}${pages.toLocaleString('uk')}`;
+    if (data.total_source === 'elasticsearch-fallback') {
+      $('page-info').textContent += ' · ⚠ БД недоступна — список з пошукового індексу';
+    }
     $('page-info').title = data.total_source === 'elasticsearch'
       ? 'Кількість — точний підрахунок за фільтрами в Elasticsearch (мілісекунди); рядки сторінки — з Citus'
+      : data.total_source === 'elasticsearch-fallback'
+      ? 'Вузол Citus недоступний: і рядки, і кількість — з Elasticsearch, де є всі місії. Нові записи для вимкненого вузла чекають у черзі'
       : 'Кількість — підрахунок у Citus' + (more ? ' до 10 000 (точний на всій таблиці тривав би десятки секунд)' : '');
     $('prev').disabled = offset === 0;
     $('next').disabled = !more && offset + PAGE >= total;

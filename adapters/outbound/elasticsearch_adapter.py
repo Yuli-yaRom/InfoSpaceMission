@@ -134,7 +134,8 @@ class ElasticsearchMissionSearchAdapter(MissionSearchPort):
             # ~60 000 збігів, а не з усіх; кількість і так «понад 10 000». Вибіркові запити — повні й точні
             kwargs["terminate_after"] = self.TOTAL_HITS_CAP
         else:
-            kwargs["sort"] = [{"launch_year": flt.order}]
+            # Той самий порядок, що в SQL-списку (рік, далі назва) — резервний список з ES виглядає так само
+            kwargs["sort"] = [{"launch_year": flt.order}, {"name.raw": "asc" if flt.order == "desc" else "desc"}]
         res = await self._es.search(**kwargs)
         hits = res["hits"]
         return SearchPageDTO(

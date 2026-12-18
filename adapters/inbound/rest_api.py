@@ -8,11 +8,14 @@ from application.mission_ports import (
     MapReduceUseCase, MetricsUseCase, MissionCommandUseCase, MissionQueryUseCase,
     MissionSearchUseCase, ResilienceUseCase, ShadowReadUseCase, ShardingUseCase,
 )
+from application.circuit_breaker import BreakerRegistry, CircuitOpenError
 from application.search_sync import SearchSync
 from domain.dtos import RecommendationDTO
 from domain.mission_dtos import (
-    AstronautProfileDTO, AstronautSearchResultDTO, BenchmarkRunDTO, BenchmarkStartRequest, ClusterEventDTO, DeleteResultDTO, ExplainDTO,
-    GeneratorSettingsPatch, GeneratorStatusDTO, MapReduceResultDTO, MetricSampleDTO,
+    AstronautProfileDTO, AstronautSearchResultDTO, BenchmarkRunDTO, BenchmarkStartRequest, BreakerStatusDTO,
+    ClusterEventDTO, DeleteResultDTO, ExplainDTO,
+    GeneratorSettingsPatch, GeneratorStatusDTO, MapReduceResultDTO, MetricSampleDTO, OverflowActionRequest,
+    OverflowActionResultDTO,
     MissionCreateRequest, MissionDetailsDTO, MissionDTO, MissionFilter, MissionPageDTO, NodeHealthDTO,
     RecentQueryDTO, ResilienceCheckDTO, ResilienceSnapshotDTO, SearchResultDTO, ShadowReadSettingsPatch,
     ShadowReadStatusDTO,
@@ -30,6 +33,8 @@ def _search_unavailable(e: Exception) -> HTTPException:
         # Не помилка ES, а захист від перевантаження: клієнт може повторити за секунду
         return HTTPException(status_code=503, headers={"Retry-After": "1"},
                              detail=f"Пошук перевантажений ({e}) — спробуйте ще раз за секунду")
+    if isinstance(e, CircuitOpenError):   # відповідь одразу, без очікування тайм-ауту Elasticsearch
+        return HTTPException(status_code=503, detail=f"Пошук тимчасово недоступний: {e}")
     return HTTPException(status_code=503, detail=f"Пошук тимчасово недоступний: {type(e).__name__}")
 
 
@@ -199,9 +204,25 @@ class GeneratorControlRestController:
         self.router = APIRouter(prefix="/api")
         self.router.add_api_route("/generator", self.get_status, methods=["GET"], response_model=GeneratorStatusDTO)
         self.router.add_api_route("/generator", self.update, methods=["PUT"], response_model=GeneratorStatusDTO)
+        self.router.add_api_route("/generator/overflow", self.overflow, methods=["POST"],
+                                  response_model=OverflowActionResultDTO)
 
     async def get_status(self) -> GeneratorStatusDTO:
         return self._gen.status()
+
+    async def overflow(self, req: OverflowActionRequest) -> OverflowActionResultDTO:
+        """Рішення адміністратора про чергу вузла, що не приймає запис: clear (з confirm) | disk | redistribute.
+        Дозволено й під час заміру: це рішення про безпеку даних, а не налаштування навантаження."""
+        try:
+            return await self._gen.overflow_action(req.action, req.node, req.confirm)
+        except LookupError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=428, detail=str(e))
+        except (ValueError, NotImplementedError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:  # noqa: BLE001 — напр. жоден інший воркер не прийняв рядки
+            raise HTTPException(status_code=503, detail=f"Дія не вдалася: {e}")
 
     async def update(self, patch: GeneratorSettingsPatch) -> GeneratorStatusDTO:
         if self._locked():
@@ -351,6 +372,19 @@ class DataAdminRestController:
         if not res.deleted_rows:
             raise HTTPException(status_code=404, detail="Місію не знайдено")
         return res
+
+
+class BreakerRestController:
+    """GET /api/cluster/breakers — стан запобіжників (circuit breaker) Redis і Elasticsearch."""
+
+    def __init__(self, registry: BreakerRegistry):
+        self._reg = registry
+        self.router = APIRouter(prefix="/api")
+        self.router.add_api_route("/cluster/breakers", self.list, methods=["GET"],
+                                  response_model=List[BreakerStatusDTO])
+
+    async def list(self) -> List[BreakerStatusDTO]:
+        return self._reg.statuses()
 
 
 class ResilienceRestController:

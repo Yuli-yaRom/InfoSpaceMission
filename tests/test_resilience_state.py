@@ -400,4 +400,6 @@ def test_app_starts_when_rows_cannot_be_counted(monkeypatch):
     monkeypatch.setattr(InMemoryMissionRepository, "find_by_filters", broken)   # БД недоступна й для читання
     with TestClient(create_app(run_generator=False)) as c:
         assert c.get("/api/stats").status_code == 200
-        assert c.get("/api/missions").status_code == 503
+        # БД недоступна для читання — список з пошукового індексу, а не 503
+        r = c.get("/api/missions")
+        assert r.status_code == 200 and r.json()["total_source"] == "elasticsearch-fallback"

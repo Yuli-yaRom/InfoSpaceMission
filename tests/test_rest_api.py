@@ -106,3 +106,30 @@ def test_list_sort_direction(client):
     assert years == sorted(years, reverse=True)
     assert [m["launch_year"] for m in asc] == sorted(years)
     assert client.get("/api/missions", params={"order": "sideways"}).status_code == 422
+
+
+def test_list_comes_from_search_index_when_a_shard_is_down():
+    """Вимоги викладача: без шарди система працює з наявними даними — список береться з Elasticsearch."""
+    import asyncio
+
+    from adapters.outbound.in_memory_mission_repository import InMemoryMissionRepository, InMemoryMissionSearch
+    from application.mission_services import MissionQueryService
+    from domain.mission_dtos import MissionDTO, MissionFilter
+
+    class ShardDown(InMemoryMissionRepository):
+        async def find_by_filters(self, flt):
+            raise ConnectionError("could not connect to citus-worker-2")
+
+    missions = [MissionDTO(id=f"m{i}", name=f"M{i}", type="PROBE", status="ACTIVE", agency_id="NASA",
+                           celestial_body_id="mars" if i % 2 else "moon", launch_year=2000 + i) for i in range(8)]
+    search = InMemoryMissionSearch()
+    asyncio.run(search.index_many(missions))
+    page = asyncio.run(MissionQueryService(ShardDown(), search).list_missions(MissionFilter(body="mars", limit=3)))
+    assert page.total_source == "elasticsearch-fallback" and page.total == 4
+    assert all(m.celestial_body_id == "mars" for m in page.items) and len(page.items) == 3
+
+    class AllDown(InMemoryMissionSearch):
+        async def search(self, text, flt):
+            raise ConnectionError("elasticsearch down")
+    with pytest.raises(ConnectionError, match="citus"):                   # обидва недоступні — помилка БД
+        asyncio.run(MissionQueryService(ShardDown(), AllDown()).list_missions(MissionFilter()))

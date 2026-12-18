@@ -6,7 +6,7 @@ from domain.mission_dtos import (
     AstronautDTO, AstronautMissionsPageDTO, AstronautProfileDTO, AstronautSearchResultDTO, BenchmarkRunDTO, BenchmarkStartRequest, ClusterEventDTO, DeleteResultDTO, ExplainDTO,
     GeneratorSettingsDTO, GeneratorSettingsPatch, GeneratorStatusDTO, MapReduceResultDTO, MissionDetailsDTO,
     MetricSampleDTO, MissionCreateRequest, MissionDTO, MissionFilter, MissionPageDTO,
-    NodeHealthDTO, RecentQueryDTO, ResilienceCheckDTO, ResilienceSnapshotDTO, SearchPageDTO,
+    NodeHealthDTO, OverflowActionResultDTO, ShutdownSummaryDTO, RecentQueryDTO, ResilienceCheckDTO, ResilienceSnapshotDTO, SearchPageDTO,
     SearchResultDTO, ShadowReadSettingsDTO, ShadowReadSettingsPatch, ShadowReadStatusDTO, ShardDistributionDTO,
     StatsDTO, VacuumResultDTO,
 )
@@ -341,6 +341,18 @@ class GeneratorControlPort(ABC):
     def batch_latencies_since(self, t_monotonic: float) -> List[float]:
         """Час запису кожної пачки (мс) з моменту t (для перцентилів у замірі)."""
 
+    def node_counters(self) -> Dict[str, int]:
+        """Підтверджено записаних рядків окремо по вузлах (кумулятивно). Порожньо — без поділу за вузлами."""
+        return {}
+
+    async def shutdown(self, timeout: float) -> Optional[ShutdownSummaryDTO]:
+        """Плавна зупинка: перестати генерувати й дописати буфер (не довше timeout с)."""
+        return None
+
+    async def overflow_action(self, action: str, node: str, confirm: bool = False) -> OverflowActionResultDTO:
+        """Рішення адміністратора про чергу вузла: clear | disk | redistribute (див. FakeGeneratorAdapter)."""
+        raise NotImplementedError("цей генератор не підтримує дій із чергою")
+
     @abstractmethod
     def quiesced(self, timeout: float = 30.0) -> AsyncContextManager[None]:
         """Тимчасово зупинити нові операції з БД. Якщо поточні не завершились за timeout —
@@ -410,6 +422,48 @@ class BufferJournalPort(ABC):
     @abstractmethod
     def load(self) -> List[Tuple[str, List[MissionDTO]]]:
         """Незаписані пачки з попереднього запуску, від найстарішої."""
+
+
+class OverflowSpillPort(ABC):
+    """«Вивантажити на диск»: черга вузла, що не приймає запис, переноситься з пам'яті у файли.
+    Пам'ять звільняється для інших вузлів, рядки дописуються з диска, коли вузол повернеться."""
+
+    @abstractmethod
+    def save(self, node: str, rows: List[MissionDTO]) -> str:
+        """Записати рядки у новий файл (повністю, з fsync) і повернути його ключ."""
+
+    @abstractmethod
+    def list(self) -> List[Tuple[str, str, int]]:
+        """Наявні файли: (вузол, ключ, рядків), від найстарішого."""
+
+    @abstractmethod
+    def load(self, node: str, key: str) -> List[MissionDTO]: ...
+
+    @abstractmethod
+    def remove(self, node: str, key: str) -> None: ...
+
+
+class OverflowStagingPort(ABC):
+    """«Перерозподілити на інші вузли». Рядок вимкненого вузла не можна записати в чужий шард: шард
+    визначає хеш id, і Citus шукав би рядок лише там. Тому рядки тимчасово лежать у звичайній
+    (нерозподіленій) таблиці missions_overflow на живих воркерах і переносяться у свій шард, коли
+    їхній вузол повернеться."""
+
+    @abstractmethod
+    async def stage(self, target_node: str, rows: List[MissionDTO]) -> str:
+        """Записати рядки на один із живих вузлів (не target_node). Повертає вузол, що їх прийняв."""
+
+    @abstractmethod
+    async def counts(self) -> Dict[str, int]:
+        """Скільки рядків чекає: вузол призначення -> рядків (з доступних вузлів)."""
+
+    @abstractmethod
+    async def take(self, target_node: str, limit: int) -> Tuple[Optional[str], List[MissionDTO]]:
+        """До limit найстаріших рядків для target_node: (вузол, де вони лежать, рядки)."""
+
+    @abstractmethod
+    async def remove(self, holder: str, ids: List[str]) -> None:
+        """Прибрати перенесені рядки з тимчасової таблиці вузла holder."""
 
 
 class SearchBacklogPort(ABC):

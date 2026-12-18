@@ -102,10 +102,15 @@ pytest
 - `GET  /api/sharding/explain?body=mars` — план: один шард vs усі
 - `GET  /api/mapreduce/decades`, `GET /api/mapreduce/terms` — власний map-reduce по шардах
 - `GET  /api/stats`, `POST /api/stats/recount` — рядків у БД (лічильник / точний count), швидкість, розмір
-- `GET/PUT /api/generator` — стан і налаштування генератора (швидкість, максимум, пауза, модифікації)
-- `GET  /api/metrics?since=`, `GET /api/metrics.csv` — часовий ряд швидкості запису
+- `GET/PUT /api/generator` — стан і налаштування генератора (швидкість, максимум, пауза, модифікації,
+  `overflow_policy`); у стані — черги вузлів, вивантажене на диск / в `missions_overflow`, `overflow`, `journal_ok`
+- `POST /api/generator/overflow {"action": "clear|disk|redistribute", "node": "...", "confirm": true}` — рішення
+  адміністратора, коли черга вузла заповнила буфер ([docs/resilience.md](docs/resilience.md), розділ 5)
+- `GET  /api/metrics?since=`, `GET /api/metrics.csv` — часовий ряд швидкості запису (і окремо по вузлах:
+  `node_rates`, `node_queued`)
 - `GET/POST /api/benchmarks`, `GET /api/benchmarks/current`, `POST /api/benchmarks/stop`, `DELETE /api/benchmarks/{id}`
 - `GET  /api/data/preview?<фільтри>`, `DELETE /api/data?<фільтри>`, `DELETE /api/data/all?confirm=yes`,
   `POST /api/data/vacuum?full=`, `DELETE /api/missions/{id}` — видалення
 - `GET  /api/cluster/health`, `GET /api/cluster/events`, `POST /api/resilience/snapshot`, `POST /api/resilience/check`
+- `GET  /api/cluster/breakers` — запобіжники (circuit breaker) Redis і Elasticsearch: стан, помилок підряд, відхилено одразу
 - `GET/POST /api/sharding/rebalance` — ребалансування шардів (після додавання вузла)
