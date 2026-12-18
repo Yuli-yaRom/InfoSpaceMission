@@ -1,6 +1,6 @@
 """Довідники агентств, небесних тіл і астронавтів. Під час старту записуються в БД; щоб додати запис,
 допишіть рядок тут. Біографії астронавтів — англійською, для аналізатора english в Elasticsearch."""
-from domain.mission_dtos import AgencyDTO, AstronautDTO, CelestialBodyDTO
+from domain.mission_dtos import AgencyDTO, AstronautDTO, CelestialBodyDTO, CrewMemberDTO, MissionDetailsDTO, MissionDTO
 
 AGENCIES = [AgencyDTO(id=i, name=n, country=c) for i, n, c in (
     ("NASA", "Національне управління з аеронавтики і дослідження космічного простору", "США"),
@@ -65,3 +65,17 @@ ASTRONAUTS = [AstronautDTO(id=i, name=n, name_en=e, country=c, agency_id=a, birt
      "Military pilot and the first astronaut of China. In October 2003 Shenzhou 5 carried him around Earth "
      "14 times, making China the third country to launch a human into space."),
 )]
+
+
+def details_from_reference(m: MissionDTO) -> MissionDetailsDTO:
+    """Картка місії без БД (шард із нею недоступний): документ з Elasticsearch + ці самі довідники.
+    Довідники незмінні під час роботи, тож результат той самий, що дав би JOIN у Citus."""
+    agencies = {a.id.lower(): a for a in AGENCIES}
+    bodies = {b.id.lower(): b for b in BODIES}
+    astronauts = {a.id: a for a in ASTRONAUTS}
+    return MissionDetailsDTO(
+        **m.model_dump(), source="index",
+        agency=agencies.get(m.agency_id.lower()),
+        celestial_body=bodies.get(m.celestial_body_id.lower()),
+        crew_members=[CrewMemberDTO(astronaut=astronauts[c.astronaut_id], role=c.role)
+                      for c in m.crew if c.astronaut_id in astronauts])

@@ -1,6 +1,6 @@
 from typing import Callable, List, Literal, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Response
 from fastapi.responses import PlainTextResponse
 
 from application.mission_ports import (
@@ -188,11 +188,16 @@ class MissionRestController:
         self.router.add_api_route("/missions", self.create_mission, methods=["POST"],
                                   response_model=MissionDTO, status_code=201)
 
-    async def create_mission(self, request: MissionCreateRequest) -> MissionDTO:
+    async def create_mission(self, request: MissionCreateRequest, response: Response) -> MissionDTO:
+        """201 — записано в БД; 202 — БД (шард) зараз не приймає запис, місія в черзі запису й запишеться,
+        коли вузол повернеться; 503 — і черга не працює."""
         try:
-            return await self._uc.create_mission(request)
+            mission, queued = await self._uc.submit_mission(request)
         except Exception as e:  # noqa: BLE001
             raise _db_unavailable(e)
+        if queued:
+            response.status_code = 202
+        return mission
 
 
 class GeneratorControlRestController:
