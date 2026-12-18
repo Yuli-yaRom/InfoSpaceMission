@@ -29,6 +29,7 @@ x-citus-worker: &citus-worker
   command: >-
     postgres
     -c shared_buffers=${PG_WORKER_SHARED_BUFFERS:-1536MB}
+    -c wal_log_hints=on
     -c effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-6GB}
     -c work_mem=${PG_WORK_MEM:-32MB}
     -c maintenance_work_mem=${PG_MAINTENANCE_WORK_MEM:-512MB}
@@ -91,6 +92,40 @@ services:
     <<: *citus-worker
     volumes:
       - citus_worker3:/var/lib/postgresql/data
+
+  # Гаряча копія citus-worker-2 (потокова реплікація). Не стартує з `docker compose up`: профіль replica,
+  # керування — ./scripts/replica.sh start | status | failover | failback (docs/replication.md).
+  # wal_log_hints=on (і на воркерах вище) — щоб після перемикання старий primary наздоганяв нового через
+  # pg_rewind за секунди, а не повним копіюванням усього тому
+  citus-worker-2-replica:
+    image: infospacemission-citus:12.1.6
+    profiles: ["replica"]
+    restart: unless-stopped
+    init: true
+    environment:
+      POSTGRES_USER: space
+      POSTGRES_PASSWORD: space
+      POSTGRES_DB: space
+      POSTGRES_HOST_AUTH_METHOD: trust
+      PRIMARY_HOST: citus-worker-2
+      SLOT: worker2_replica
+    entrypoint: ["/replica-entrypoint.sh"]
+    command: >-
+      postgres
+      -c shared_buffers=${PG_REPLICA_SHARED_BUFFERS:-512MB}
+      -c wal_log_hints=on
+      -c effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-6GB}
+      -c max_wal_size=${PG_MAX_WAL_SIZE:-4GB}
+      -c hot_standby_feedback=on
+    volumes:
+      - citus_worker2_replica:/var/lib/postgresql/data
+      - ./docker/replica/entrypoint.sh:/replica-entrypoint.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U space -d space"]
+      interval: 5s
+      timeout: 5s
+      retries: 1000
+      start_period: 3600s
 
   # 5. Пошуковий рушій (Elasticsearch): повнотекстовий пошук і схожі місії
   elasticsearch:
@@ -175,6 +210,7 @@ volumes:
   citus_worker1:
   citus_worker2:
   citus_worker3:
+  citus_worker2_replica:
   esdata:
   redisdata:
   app_spool:
