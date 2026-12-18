@@ -1,0 +1,93 @@
+// Архітектура InfoSpaceMission (актуально після PR #22 і #23).
+// Рендер: dot -Tsvg docs/architecture.dot -o docs/architecture.svg  (і -Tpng -Gdpi=150 для PNG)
+digraph InfoSpaceMission {
+  graph [fontname="Helvetica", fontsize=13, rankdir=TB, nodesep=0.35, ranksep=0.75, splines=true,
+         pad=0.3, newrank=true];
+  node  [fontname="Helvetica", fontsize=12, shape=box, style="rounded,filled", fillcolor="#f2f2f2",
+         color="#444444", penwidth=1.1, margin="0.18,0.08"];
+  edge  [fontname="Helvetica", fontsize=10.5, color="#555555", arrowsize=0.7];
+
+  ui [label="Вебінтерфейс (браузер)\nМісії · Пошук · Астронавти · Шардінг · Навантаження · Відмовостійкість\nбанер «що недоступно» на всіх вкладках",
+      fillcolor="#e4e4e4"];
+
+  subgraph cluster_app {
+    label="Контейнер app — FastAPI, вхідні адаптери: REST-контролери";
+    labeljust=l; style="rounded,dashed"; color="#888888"; fontsize=12;
+
+    gen    [label="Генератор навантаження\nбуфер ≤ GENERATOR_BUFFER · черга вузла\nкопія буфера на диску · «на диск»"];
+    search [label="MissionSearchService\nповнотекстовий пошук;\nES недоступний → search_db"];
+    recs   [label="RecommendationService\nсхожі місії"];
+    cmd    [label="MissionCommandService\nзапис, зміна, видалення;\nшард недоступний → у чергу (202)"];
+    query  [label="MissionQueryService\nфільтри, картка місії, астронавти;\nsearch_db — пошук без ES"];
+    sync   [label="SearchSync\nдоіндексація: id, які ES\nне прийняв (черга на диску)"];
+    shard  [label="ShardingService / MapReduce\nрозподіл, map-reduce,\nстан вузлів"];
+    reader [label="Фонове читання\nокремий процес ОС\n(для замірів)", style="rounded,dashed,filled", fillcolor="#fafafa"];
+
+    { rank=same; shard; reader; cmd; sync; query; search; recs; }
+    shard -> reader -> cmd -> sync -> query -> search -> recs [style=invis];
+  }
+
+  redis [shape=cylinder, label="Redis\nкеш пошуку search:*\nкеш рекомендацій recs:*\nостанні 20 запитів", fillcolor="#efefef"];
+  es    [shape=cylinder, label="Elasticsearch\nкопія місій для пошуку\n(похідні дані)", fillcolor="#efefef"];
+  coord [shape=cylinder, label="Citus: координатор\n(джерело істини)", fillcolor="#d9d9d9"];
+  w1    [shape=cylinder, label="worker-1\nшард 1", fillcolor="#efefef"];
+  w2    [shape=cylinder, label="worker-2\nшард 2", fillcolor="#efefef"];
+  w3    [shape=cylinder, label="worker-3\nшард 3", fillcolor="#efefef"];
+  repl  [shape=cylinder, label="worker-2-replica\nгаряча копія (standby)\nfailover 1–2 с", style="dashed,filled", fillcolor="#fafafa"];
+
+  legend [shape=note, fillcolor="#fffbe6", color="#b8a64a", fontsize=10.5,
+          label="⚡ — виклик через запобіжник:\n3 помилки поспіль → 15 с одразу відмова,\nпотім один пробний запит\n\nbackpressure: ≤ 12 читань БД і ≤ 16 пошуків\nодночасно, зайве — одразу 503 з Retry-After\n\nпунктир — запасний шлях при відмові"];
+
+  { rank=same; coord; es; redis; }
+  coord -> es -> redis [style=invis];
+  { rank=same; w1; w2; w3; legend; }
+  w1 -> w2 -> w3 -> legend [style=invis];
+  ui -> gen [style=invis];
+
+  // Інтерфейс → сервіси
+  ui -> search [label="GET /api/search"];
+  ui -> recs   [label="…/recommendations"];
+  ui -> cmd    [label="POST, DELETE"];
+  ui -> query  [label="GET /api/missions…"];
+  ui -> shard  [label="/api/sharding…"];
+
+  // Генератор
+  gen -> cmd [label="пачки"];
+  cmd -> gen [style=dashed, constraint=false];
+
+  // Пошук
+  search -> redis [label="⚡ 1. get / 3. put"];
+  search -> es    [label="⚡ 2. промах кешу"];
+  search -> query [style=dashed, constraint=false];
+
+  // Рекомендації
+  recs -> redis [label="⚡ 1. кеш"];
+  recs -> es    [label="⚡ 2. more_like_this"];
+  recs -> coord [style=dotted, label="місія за id"];
+
+  // Запис
+  cmd -> coord [label="1. запис (COPY по вузлах)"];
+  cmd -> es    [style=dashed, label="⚡ 2. індексація"];
+  cmd -> sync  [style=dotted, constraint=false];
+
+  // Читання
+  query -> coord [label="1. SQL: сторінка, картка;\nбез ES — фільтри / ILIKE"];
+  query -> es    [style=dashed, label="⚡ кількість за фільтрами;\nшард недоступний →\nсписок і картка"];
+
+  // Доіндексація
+  sync -> coord [style=dotted, label="стан рядка"];
+  sync -> es    [style=dotted, label="⚡ доіндексувати"];
+
+  // Напряму до воркерів
+  shard -> w1 [style=dashed, label="напряму"];
+  shard -> w2 [style=dashed];
+  shard -> w3 [style=dashed];
+
+  reader -> coord [style=dashed, label="≤ 32 читання\nодночасно"];
+
+  // Citus
+  coord -> w1 [label="hash(id)"];
+  coord -> w2 [label="hash(id)"];
+  coord -> w3 [label="hash(id)"];
+  w2 -> repl [style=dashed, label="WAL (потокова\nреплікація)"];
+}
