@@ -38,6 +38,7 @@ from adapters.outbound.in_memory_mission_repository import (
     InMemoryAstronautRepository, InMemoryAstronautSearch, InMemoryMissionRepository, InMemoryMissionSearch,
     InMemoryRecentQueries, InMemoryRecommendationCache, InMemorySearchCache,
 )
+from adapters.outbound.reference_data import details_from_reference
 from adapters.outbound.seed_data import seed_missions
 from adapters.outbound.state_files import (
     FileBufferJournal, FileOverflowSpill, FileSearchBacklog, InMemorySearchBacklog,
@@ -195,6 +196,7 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
         router=shards if isinstance(shards, WriteRouterPort) else None,
         # Дії адміністратора при переповненні черги вузла
         spill=FileOverflowSpill(f"{spool_dir}/overflow") if spool_dir else None, staging=staging)
+    commands.queue = generator.accept   # ручне додавання, яке БД не прийняла, — у ту саму чергу запису
     recorder = MetricsRecorder(repo, generator, ledger)
     resilience = ResilienceService(repo, ledger, generator, health, shards)
     generator.on_event = resilience.log_event
@@ -305,7 +307,8 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
     if shards is not None:
         app.include_router(ShardingRestController(ShardingService(shards), MapReduceService(shards)).router)
     app.include_router(SearchSyncRestController(sync).router)
-    app.include_router(MissionQueryRestController(MissionQueryService(repo, search)).router)
+    app.include_router(MissionQueryRestController(
+        MissionQueryService(repo, search, details_from_index=details_from_reference)).router)
     app.include_router(AstronautRestController(astronauts).router)
     app.include_router(MissionRestController(commands).router)
     app.include_router(GeneratorControlRestController(generator, locked=benchmarks.is_running).router)

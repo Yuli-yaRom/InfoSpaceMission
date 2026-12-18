@@ -3,7 +3,7 @@ import logging
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Callable, List, Optional, Tuple
 
 from application.mission_ports import (
     GetRecommendationsUseCase, MissionCommandUseCase, MissionQueryUseCase,
@@ -33,18 +33,40 @@ class MissionQueryService(MissionQueryUseCase):
     # Підрахунок у ES зазвичай ~2 мс (перший раз для фільтра — до ~1 с). Якщо ES зайнятий, список не
     # чекає довше за це, а рахує в SQL з межею. Без кешу: після видалення чи вставки число має бути свіжим
     COUNT_TIMEOUT_S = 1.5
+    # Скільки чекати БД, перш ніж брати дані з Elasticsearch. Вимкнений вузол відповідає помилкою одразу,
+    # а «завислий» (мережа, диск) тримав би запит до citus.node_connection_timeout (30 с). Найповільніший
+    # звичайний список (глибока сторінка з фільтром) — ~1 с, картка місії — мілісекунди
+    LIST_TIMEOUT_S = 10.0
+    ONE_TIMEOUT_S = 5.0
 
-    def __init__(self, repository: MissionRepositoryPort, search: Optional[MissionSearchPort] = None):
+    def __init__(self, repository: MissionRepositoryPort, search: Optional[MissionSearchPort] = None,
+                 details_from_index: Optional[Callable[[MissionDTO], MissionDetailsDTO]] = None):
         self._repo = repository
         self._search = search
+        # Картка з документа індексу (довідники — у адаптері); без неї — лише поля самої місії
+        self._details_from_index = details_from_index or (
+            lambda m: MissionDetailsDTO(**m.model_dump(), source="index"))
+
+    async def _from_index(self, mission_id: str, db_error: Exception) -> MissionDTO:
+        """Шард із місією недоступний: вона є в Elasticsearch. Індекс теж недоступний — помилка БД."""
+        if self._search is None:
+            raise db_error
+        log.warning("Місія %s: БД недоступна (%s) — читаємо з Elasticsearch", mission_id, type(db_error).__name__)
+        try:
+            m = await self._search.get_by_id(mission_id)
+        except Exception:  # noqa: BLE001
+            raise db_error from None
+        if m is None:   # ще не проіндексована — «не знайдено» було б неправдою: БД просто недоступна
+            raise db_error
+        return m
 
     async def _index_count(self, flt: MissionFilter) -> Optional[int]:
         return await asyncio.wait_for(self._search.count_filtered(flt), self.COUNT_TIMEOUT_S)
 
     async def list_missions(self, flt: MissionFilter) -> MissionPageDTO:
         try:
-            items = await self._repo.find_by_filters(flt)
-        except Exception as db_error:  # noqa: BLE001
+            items = await asyncio.wait_for(self._repo.find_by_filters(flt), self.LIST_TIMEOUT_S)
+        except Exception as db_error:  # noqa: BLE001 — зокрема TimeoutError: вузол завис, а не впав
             # Шард або координатор недоступний: Citus не відповість на запит до всіх шардів. В Elasticsearch
             # лежать усі місії — список з тими самими фільтрами й сортуванням береться звідти
             if self._search is None:
@@ -75,10 +97,16 @@ class MissionQueryService(MissionQueryUseCase):
                               items=items, total_source="sql")
 
     async def get_mission(self, mission_id: str) -> Optional[MissionDTO]:
-        return await self._repo.find_by_id(mission_id)
+        try:
+            return await asyncio.wait_for(self._repo.find_by_id(mission_id), self.ONE_TIMEOUT_S)
+        except Exception as db_error:  # noqa: BLE001
+            return await self._from_index(mission_id, db_error)
 
     async def get_details(self, mission_id: str) -> Optional[MissionDetailsDTO]:
-        details = await self._repo.find_details(mission_id)
+        try:
+            details = await asyncio.wait_for(self._repo.find_details(mission_id), self.ONE_TIMEOUT_S)
+        except Exception as db_error:  # noqa: BLE001
+            details = self._details_from_index(await self._from_index(mission_id, db_error))
         if details is not None:
             details.links = mission_links(details)
         return details
@@ -106,20 +134,40 @@ class MissionCommandService(MissionCommandUseCase):
         self.ledger = ledger or WriteLedger()
         self._sync = sync
         self.es_failures = 0
+        # Черга запису (буфер генератора): туди йде ручне додавання, якщо БД або шард не приймає запис.
+        # Задається в app.py, коли генератор працює; None — помилка БД повертається користувачу
+        self.queue: Optional[Callable[[List[MissionDTO]], None]] = None
+
+    async def submit_mission(self, request: MissionCreateRequest) -> Tuple[MissionDTO, bool]:
+        """Ручне додавання. (місія, True) — БД зараз не приймає запис, місію поставлено в чергу: вона
+        запишеться, коли вузол повернеться (як і рядки генератора), а пошук знаходить її вже зараз."""
+        missions = [MissionDTO(id=str(uuid.uuid4()), **request.model_dump())]
+        try:
+            await self._store(missions)
+            return missions[0], False
+        except Exception:  # noqa: BLE001
+            if self.queue is None:
+                raise
+        self.queue(missions)          # RuntimeError, якщо черга зупинена (плавна зупинка) → 503
+        log.warning("Ручне додавання: БД не прийняла запис — %d місій у черзі запису", len(missions))
+        await self._index(missions)
+        return missions[0], True
 
     async def create_mission(self, request: MissionCreateRequest) -> MissionDTO:
         return (await self.create_missions([request]))[0]
 
     async def create_missions(self, requests: List[MissionCreateRequest]) -> List[MissionDTO]:
         missions = [MissionDTO(id=str(uuid.uuid4()), **r.model_dump()) for r in requests]
-        if not missions:
-            return missions
+        if missions:
+            await self._store(missions)
+        return missions
+
+    async def _store(self, missions: List[MissionDTO]) -> None:
         await self._repo.save_many(missions)
         self.ledger.add_inserted(len(missions))
         log.info("Додано місій: %d (%s%s)", len(missions), ", ".join(m.name for m in missions[:3]),
                  "…" if len(missions) > 3 else "")
         await self._index(missions)
-        return missions
 
     async def _index(self, missions: List[MissionDTO]) -> None:
         try:
@@ -289,7 +337,15 @@ class RecommendationService(GetRecommendationsUseCase):
         if cached is not None and len(cached) >= limit:
             return cached[:limit]
 
-        mission = await self._repo.find_by_id(mission_id)
+        try:
+            mission = await asyncio.wait_for(self._repo.find_by_id(mission_id), MissionQueryService.ONE_TIMEOUT_S)
+        except Exception as db_error:  # noqa: BLE001
+            # Шард із місією недоступний: схожі шукає Elasticsearch, а саму місію він теж має
+            log.warning("Рекомендації для %s: БД недоступна (%s) — місія з Elasticsearch",
+                        mission_id, type(db_error).__name__)
+            mission = await self._search.get_by_id(mission_id)
+            if mission is None:
+                raise db_error
         if mission is None:
             raise KeyError(mission_id)
         similar = await self._search.find_similar(mission, limit)

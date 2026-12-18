@@ -110,6 +110,12 @@ class ElasticsearchMissionSearchAdapter(MissionSearchPort):
     def _to_dto(hit: Dict[str, Any]) -> MissionDTO:
         return MissionDTO(id=hit["_id"], **hit["_source"])
 
+    async def get_by_id(self, mission_id: str) -> Optional[MissionDTO]:
+        # 404 — звичайна відповідь «немає», а не збій ES: не має відкривати запобіжник
+        resp = await self._es.options(ignore_status=404).get(index=self._index, id=mission_id)
+        doc = getattr(resp, "body", resp)
+        return self._to_dto(doc) if doc.get("found") else None
+
     # Скільки збігів рахувати точно. track_total_hits=True змушує ES перебрати всі збіги: на 190 млн
     # документів «moon landing» (140 млн збігів) — 4,8 с, з межею 10 000 — 0,12 с. Глибше 10 000
     # результатів ES однаково не гортає (index.max_result_window), тож для сторінок межа нічого не змінює

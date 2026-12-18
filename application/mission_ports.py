@@ -34,6 +34,10 @@ class MissionCommandUseCase(ABC):
     @abstractmethod
     async def create_missions(self, requests: List[MissionCreateRequest]) -> List[MissionDTO]: ...
 
+    async def submit_mission(self, request: MissionCreateRequest) -> Tuple[MissionDTO, bool]:
+        """Ручне додавання: (місія, чи поставлена в чергу замість запису в БД)."""
+        return await self.create_mission(request), False
+
 
 class MissionSearchUseCase(ABC):
     """П. 15: повнотекстовий пошук (Elasticsearch) з кешем cache-aside (Redis)."""
@@ -212,6 +216,10 @@ class MissionSearchPort(ABC):
 
     @abstractmethod
     async def search(self, text: str, flt: MissionFilter) -> SearchPageDTO: ...
+
+    async def get_by_id(self, mission_id: str) -> Optional[MissionDTO]:
+        """Місія з індексу — резервне джерело, коли шард із нею недоступний. None — немає в індексі."""
+        return None
 
     @abstractmethod
     async def find_similar(self, mission: MissionDTO, limit: int) -> List[MissionDTO]: ...

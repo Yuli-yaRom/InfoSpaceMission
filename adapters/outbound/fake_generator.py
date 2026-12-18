@@ -209,6 +209,7 @@ class FakeGeneratorAdapter(GeneratorControlPort):
         self._auto_task: Optional[asyncio.Task] = None
         self._auto_at = 0.0
         self._stopping = False                          # плавна зупинка: нові рядки не генеруються
+        self._running = False                           # run() працює: записувачі розбирають чергу
 
         self._gate: Optional[asyncio.Event] = None      # закрито — нові операції з БД чекають
         self._work: Optional[asyncio.Event] = None      # у буфері з'явилась пачка
@@ -340,12 +341,14 @@ class FakeGeneratorAdapter(GeneratorControlPort):
 
     async def run(self) -> None:
         self._ensure_events()
+        self._running = True
         self.restore()
         mod_task = asyncio.create_task(self._modifier_loop())
         recover_task = asyncio.create_task(self._recover_overflow())
         try:
             await self._producer_loop()
         finally:
+            self._running = False
             mod_task.cancel()
             recover_task.cancel()
             for t in [*self._writers.values(), *self._drainers.values()]:
@@ -448,6 +451,19 @@ class FakeGeneratorAdapter(GeneratorControlPort):
                     n, carry = room, 0.0
                 if n:
                     self._enqueue(n, s.batch_size)
+
+    def accept(self, rows: List[MissionDTO]) -> None:
+        """Рядки, які БД не прийняла при ручному додаванні: у ту саму чергу, що й згенеровані. Далі все як
+        для них — запис по вузлах, черга вимкненого вузла, копія на диску, дописування після повернення.
+        Рахуються в «згенеровано», щоб інваріант згенеровано = записано + у черзі + відкинуто тримався."""
+        if not self._running or self._stopping:
+            raise RuntimeError("Черга запису не працює (генератор зупинено) — місію не збережено")
+        batch = _Batch(list(rows))
+        self._persist(batch, batch.rows)
+        self._queue.append(batch)
+        self._queued_rows += len(rows)
+        self.generated += len(rows)
+        self._work.set()
 
     def _enqueue(self, n: int, batch_size: int) -> None:
         if self._stopping:   # зупинка почалась, поки продюсер чекав
