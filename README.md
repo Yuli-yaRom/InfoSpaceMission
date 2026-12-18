@@ -6,7 +6,8 @@
 [docs/load_testing.md](docs/load_testing.md); шард на іншому комп'ютері — [docs/multi_host.md](docs/multi_host.md);
 відмови, гарантії й резервні копії — [docs/resilience.md](docs/resilience.md);
 перенесення в іншу БД або на інший сервер — [docs/migration.md](docs/migration.md);
-ORM-моделі та зв'язки — [docs/orm.md](docs/orm.md).
+ORM-моделі та зв'язки — [docs/orm.md](docs/orm.md);
+вузькі місця, латентність і масштабування — [docs/bottlenecks.md](docs/bottlenecks.md).
 
 ## Сховища
 
@@ -28,6 +29,12 @@ Map-reduce (п. 14): паралельно напряму до кожного в�
 ```bash
 docker compose up --build      # UI та API: http://localhost:8000, Swagger: /docs
 ```
+
+Пам'ять розрахована на Docker Desktop з ~20 ГБ (Settings → Resources): воркерам по 1,5 ГБ
+`shared_buffers`, координатору 0,5 ГБ, Elasticsearch 4 ГБ heap. На слабшій машині зменште в `.env`:
+`PG_WORKER_SHARED_BUFFERS=256MB`, `PG_COORDINATOR_SHARED_BUFFERS=128MB`, `PG_EFFECTIVE_CACHE_SIZE=2GB`,
+`ES_HEAP=1g` (також `PG_WORK_MEM`, `PG_MAINTENANCE_WORK_MEM`, `PG_MAX_WAL_SIZE`, для одного вузла
+`PG_SINGLE_SHARED_BUFFERS`).
 
 Схема таблиці змінилася (колонка `report`, розподілена таблиця), тож якщо раніше запускали старий
 `docker-compose.yml`, видаліть старі томи: `docker compose down -v`.
@@ -67,20 +74,27 @@ pytest
 | Фонове читання з БД: повзунок, скільки читань виконується зараз, повторів ≤ 20 % | «Навантаження» → «Фонове читання з БД», `GET/PUT /api/reader` |
 | Логи: рівні ERROR / WARNING / INFO / DEBUG з файлу налаштувань | `config/logging.yaml`, `LOG_LEVEL=DEBUG docker compose up -d app`, `logs/app.log` |
 | Резервна копія та відновлення | `python -m tools.backup create`, `check`, `restore` |
+| Латентність під навантаженням (p50/p95/p99 за видами запитів, фіксований RPS) | `docker compose exec app python -m tools.latency_test --rps 10 25 50 --duration 30`, `--cold` — пошук без кешу; `logs/latency.jsonl` |
+| Серія 30-хвилинних замірів без нагляду (максимум, пауза, модифікації, з ES і без) на окремих порожніх томах | `./scripts/benchmark_suite.sh cluster [хвилин]`, `./scripts/benchmark_suite.sh single`; робочий стек зупиняється і повертається; `logs/benchmark_suite.jsonl` |
 | Бонус: UPDATE/DELETE під навантаженням | «Генератор» → «Бонус» |
 | Бонус: воркер на іншому комп'ютері | `docker-compose.remote-worker.yml`, «Шардінг» → «Ребалансувати шарди» |
 | Міграція в іншу БД / на інший сервер | `python -m tools.migrate --target <адреса>` |
 
 ## API
 
-- `GET  /api/missions?body=&type=&status=&year_from=&year_to=&limit=&offset=` — фільтри (SQL)
+- `GET  /api/missions?body=&type=&status=&year_from=&year_to=&order=desc|asc&limit=&offset=` — фільтри (SQL);
+  сторінка — з Citus, кількість за фільтром — з Elasticsearch (`total_source: index`, точна до будь-якого числа),
+  якщо ES недоступний — SQL з межею 10 000 (`total_exact: false` → «понад 10 000»). Сортування: рік, назва, id;
+  `desc` — від нових до старих
 - `GET  /api/missions/{id}` — картка місії; `/api/missions/{id}/details` — разом з агентством, тілом, екіпажем
   і посиланнями на трансляцію / 3D-модель (зв'язки ORM)
 - `GET  /api/astronauts?q=` — пошук по біографіях астронавтів (Elasticsearch); без `q` — увесь довідник
 - `GET  /api/astronauts/{id}?limit=&offset=` — профіль астронавта і його місії (JOIN `mission_crew` ⋈ `missions`)
 - `GET/PUT /api/reader` — фонове читання з БД: швидкість, одночасних зараз, затримка, частка повторів
 - `POST /api/missions` — створити місію
-- `GET  /api/search?q=...` (+ ті самі фільтри) — пошук з підсвічуванням, `cache: HIT|MISS`, `took_ms`
+- `GET  /api/search?q=...` (+ ті самі фільтри і `order`) — пошук з підсвічуванням (усі слова запиту, з опечатками),
+  `cache: HIT|MISS`, `took_ms`; кількість точна до 10 000. Понад 16 одночасних пошуків у ES — 503
+  «перевантажено» з `Retry-After: 1`
 - `GET  /api/search/sync`, `POST /api/search/reindex` — скільки місій чекає доіндексації; повна перебудова індексу
 - `GET  /api/search/recent?limit=20` — останні запити зі статусом «Знайдено» / «Пусто»
 - `GET  /api/missions/{id}/recommendations?limit=5` — схожі місії (Elasticsearch + Redis)
