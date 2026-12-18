@@ -281,9 +281,11 @@ class MissionSearchService(MissionSearchUseCase):
         if log.isEnabledFor(logging.DEBUG):
             log.debug("Пошук «%s»: нормалізовано до %s → %s", text, normalize_query(text, flt), key)
         page: Optional[SearchPageDTO] = None
+        cache_available = True
         try:
             page = await self._cache.get(key)
         except Exception:
+            cache_available = False
             log.warning("Redis недоступний, шукаємо без кешу", exc_info=True)
         status = "HIT" if page is not None else "MISS"
         source = "index"
@@ -308,6 +310,7 @@ class MissionSearchService(MissionSearchUseCase):
                 try:
                     await self._cache.put(key, page, self._ttl)
                 except Exception:
+                    cache_available = False
                     log.warning("Не вдалося записати результат пошуку в Redis", exc_info=True)
         took_ms = round((time.perf_counter() - started) * 1000, 2)
 
@@ -323,7 +326,7 @@ class MissionSearchService(MissionSearchUseCase):
             log.warning("Не вдалося оновити список останніх запитів", exc_info=True)
 
         return SearchResultDTO(query=text, total=page.total, total_exact=page.total_exact, items=page.items,
-                               cache=status, took_ms=took_ms, source=source)
+                               cache=status, took_ms=took_ms, source=source, cache_available=cache_available)
 
     async def recent(self, limit: int = 20) -> List[RecentQueryDTO]:
         try:

@@ -146,6 +146,10 @@
   <span><b>Копія буфера на диску недоступна</b> — запис у БД триває з пам'яті, але падіння застосунку
     втратить ще не записані рядки. Перевірте місце на диску й права на теку SPOOL_DIR.</span>
 </div>
+<div class="overflow-banner full" id="outage-header" hidden role="alert">
+  <span id="outage-header-text"></span>
+  <div class="actions"><button class="btn secondary" id="outage-goto">Деталі на вкладці «Відмовостійкість»</button></div>
+</div>
 <div class="overflow-banner" id="overflow-header" hidden role="alert">
   <span id="overflow-header-text"></span>
   <div class="actions"><button class="btn secondary" id="overflow-goto">Вирішити на вкладці «Відмовостійкість»</button></div>
@@ -606,12 +610,20 @@ document.querySelectorAll('#tabs button').forEach(b => b.addEventListener('click
 // ---- Таблиця ----
 function cell(tr, text) { const td = document.createElement('td'); td.textContent = text; tr.appendChild(td); }
 
+// Текст помилки з відповіді сервера (detail), щоб на екрані було видно причину, а не лише код
+async function apiError(res) {
+  if (!res) return 'Сервер недоступний';
+  const body = await res.json().catch(() => ({}));
+  return body.detail || `HTTP ${res.status}`;
+}
+const shortError = (msg) => (msg.length > 220 ? msg.slice(0, 220) + '…' : msg);
+
 async function loadMissions() {
   const params = new URLSearchParams(currentParams);
   params.set('limit', PAGE); params.set('offset', offset);
   try {
     const res = await fetch('/api/missions?' + params);
-    if (!res.ok) throw new Error(res.status);
+    if (!res.ok) throw new Error(await apiError(res));
     const data = await res.json();
     total = data.total;
     const tbody = $('rows'); tbody.replaceChildren();
@@ -627,8 +639,11 @@ async function loadMissions() {
     const pages = Math.max(1, Math.ceil(total / PAGE));
     $('page-info').textContent = `${from}–${Math.min(offset + PAGE, total)} з ${more ? 'понад ' : ''}${total.toLocaleString('uk')}` +
       ` · сторінка ${(Math.floor(offset / PAGE) + 1).toLocaleString('uk')} з ${more ? 'понад ' : ''}${pages.toLocaleString('uk')}`;
+    $('page-info').style.color = '';
     if (data.total_source === 'elasticsearch-fallback') {
       $('page-info').textContent += ' · ⚠ БД недоступна — список з пошукового індексу';
+    } else if (data.total_source === 'sql') {
+      $('page-info').textContent += ' · ⚠ Elasticsearch недоступний — кількість рахує БД (до 10 000)';
     }
     $('page-info').title = data.total_source === 'elasticsearch'
       ? 'Кількість — точний підрахунок за фільтрами в Elasticsearch (мілісекунди); рядки сторінки — з Citus'
@@ -638,7 +653,10 @@ async function loadMissions() {
     $('prev').disabled = offset === 0;
     $('next').disabled = !more && offset + PAGE >= total;
   } catch (e) {
-    $('page-info').textContent = 'Помилка завантаження';
+    $('page-info').textContent = '⚠ Список не завантажено: ' + shortError(e.message || 'Сервер недоступний') +
+      ' (і БД, і Elasticsearch недоступні?)';
+    $('page-info').title = e.message || '';
+    $('page-info').style.color = 'var(--err)';
   }
 }
 
@@ -708,7 +726,7 @@ async function loadRecommendations(id) {
   const ul = $('detail-recs'); ul.replaceChildren();
   try {
     const res = await fetch('/api/missions/' + encodeURIComponent(id) + '/recommendations');
-    if (!res.ok) throw new Error(res.status);
+    if (!res.ok) throw new Error(await apiError(res));
     const recs = await res.json();
     if (!recs.length) { const li = document.createElement('li'); li.textContent = '–'; ul.appendChild(li); }
     for (const r of recs) {
@@ -718,8 +736,10 @@ async function loadRecommendations(id) {
       const why = document.createElement('span'); why.style.color = 'var(--muted)'; why.textContent = ' — ' + r.similarity_reason;
       li.append(a, why); ul.appendChild(li);
     }
-  } catch (_) {
-    const li = document.createElement('li'); li.textContent = 'Не вдалося завантажити'; ul.appendChild(li);
+  } catch (e) {
+    const li = document.createElement('li'); li.style.color = 'var(--err)';
+    li.textContent = '⚠ Схожі місії недоступні: ' + shortError(e.message || 'Сервер недоступний');
+    li.title = e.message || ''; ul.appendChild(li);
   }
 }
 
@@ -800,10 +820,11 @@ async function runSearch() {
           'пошук лише за фільтрами працює з бази даних.';
         box.replaceChildren(); $('search-pager').hidden = true; loadRecent(); return;
       }
-      throw new Error(res.status);
+      throw new Error(await apiError(res));
     }
     const data = await res.json();
     sTotal = data.total;
+    meta.title = '';
     // total_exact=false: збігів більше, ніж ES рахує точно (10 000) — показуємо «понад»
     const totalText = (data.total_exact === false ? 'понад ' : '') + data.total.toLocaleString('uk');
     meta.replaceChildren(
@@ -812,6 +833,8 @@ async function runSearch() {
       el('span', {}, `· знайдено ${totalText}`));
     if (data.source === 'db') meta.appendChild(
       el('span', { class: 'badge miss' }, 'з БД: Elasticsearch недоступний, лише фільтри'));
+    if (data.cache_available === false) meta.appendChild(
+      el('span', { class: 'badge miss' }, 'без кешу: Redis недоступний'));
     box.replaceChildren();
     if (!data.items.length) box.appendChild(el('div', { class: 'placeholder' }, 'Нічого не знайдено'));
     for (const h of data.items) {
@@ -832,7 +855,9 @@ async function runSearch() {
     $('s-prev').disabled = sOffset === 0;
     $('s-next').disabled = sOffset + S_PAGE >= data.total;
   } catch (e) {
-    meta.textContent = 'Помилка пошуку';
+    meta.textContent = '⚠ Помилка пошуку: ' + shortError(e.message || 'Сервер недоступний');
+    meta.title = e.message || '';
+    box.replaceChildren();
   }
   loadRecent();
 }

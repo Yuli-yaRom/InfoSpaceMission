@@ -72,3 +72,23 @@ def test_api_filter_search_works_with_es_breaker_open():
         assert body["source"] == "db"
         assert all(h["mission"]["type"] == "ROVER" for h in body["items"])
         assert c.get("/api/search", params={"q": "Mars", "type": "ROVER"}).status_code == 503
+
+
+def test_search_reports_that_redis_is_down():
+    from adapters.outbound.in_memory_mission_repository import InMemoryMissionSearch
+    from adapters.outbound.seed_data import seed_missions
+
+    class DownCache:
+        async def get(self, key):
+            raise ConnectionError("redis down")
+
+        async def put(self, key, page, ttl):
+            raise ConnectionError("redis down")
+
+    search = InMemoryMissionSearch()
+    asyncio.run(search.index_many(seed_missions()))
+    svc = MissionSearchService(search, DownCache(), InMemoryRecentQueries())
+    res = asyncio.run(svc.search("Mars", MissionFilter()))
+    assert res.total > 0 and res.cache == "MISS" and res.cache_available is False
+    ok = MissionSearchService(search, InMemorySearchCache(), InMemoryRecentQueries())
+    assert asyncio.run(ok.search("Mars", MissionFilter())).cache_available is True

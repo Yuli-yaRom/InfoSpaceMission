@@ -250,5 +250,47 @@
   document.querySelector('#tabs button[data-tab="resilience"]').addEventListener('click', refresh);
   setInterval(() => { if (tabActive()) refresh(); }, 2000);
   setInterval(loadOverflow, 2000);
+
+  // Банер на всіх вкладках: що зараз недоступно і що через це не працює
+  const BREAKER_EFFECT = {
+    Elasticsearch: 'Elasticsearch недоступний — пошук за текстом і схожі місії не працюють; список, картки й пошук за фільтрами — з БД',
+    Redis: 'Redis недоступний — пошук працює без кешу',
+  };
+  async function loadOutages() {
+    try {
+      // «Останні запити» читаються з Redis: цей легкий запит дає запобіжнику Redis помітити відмову
+      // й одужання, навіть коли ніхто не шукає (помилку сервер ковтає й повертає порожній список)
+      await fetch('/api/search/recent?limit=1').catch(() => null);
+      const [nodes, breakers] = await Promise.all([
+        fetch('/api/cluster/health').then((r) => r.json()),
+        fetch('/api/cluster/breakers').then((r) => r.json()),
+      ]);
+      const parts = [];
+      for (const n of nodes) {
+        if (n.up) continue;
+        const name = n.node.replace(/:\d+$/, '');
+        parts.push(n.role === 'coordinator'
+          ? `${name} недоступний — запис чекає в буфері, список і пошук — з Elasticsearch`
+          : `${name} недоступний — його місії показуємо з Elasticsearch, запис для нього чекає в черзі`);
+      }
+      for (const b of breakers) {
+        if (b.state === 'closed') continue;
+        parts.push((BREAKER_EFFECT[b.name] || `${b.name} недоступний`) +
+          (b.state === 'open' ? ` (запобіжник відкрито, перевірка через ${Math.ceil(b.retry_in_s)} с)` : ' (пробний запит)'));
+      }
+      const box = $('outage-header');
+      box.hidden = !parts.length;
+      if (parts.length) {
+        const text = $('outage-header-text'); text.replaceChildren();
+        parts.forEach((p, i) => { if (i) text.appendChild(el('br')); text.appendChild(el('b', {}, '⚠ ')); text.append(p); });
+      }
+    } catch (_) {
+      const box = $('outage-header'); box.hidden = false;
+      $('outage-header-text').textContent = '⚠ Застосунок не відповідає';
+    }
+  }
+  $('outage-goto').addEventListener('click', () => document.querySelector('#tabs button[data-tab="resilience"]').click());
+  loadOutages();
+  setInterval(loadOutages, 2000);
   loadOverflow();
 })();
