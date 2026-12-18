@@ -36,6 +36,17 @@ _SQL = {
         WHERE w <> '' AND created_at <= $1 GROUP BY 1, 2""",
 }
 
+# Оцінка рядків шарда без читання таблиці. n_live_tup (статистика) точний і свіжий, але обнуляється після
+# аварійної зупинки вузла чи перемикання на репліку: тоді шард у 65 млн рядків показувався б як «81 725».
+# Ознака обнулення — жодної позначки vacuum/analyze у статистиці; тоді беремо reltuples із каталогу (він
+# переживає перезапуск і реплікується) плюс те, що вставлено після обнулення.
+_SHARD_ROWS_ESTIMATE_SQL = """SELECT CASE
+    WHEN s.relid IS NULL THEN greatest(c.reltuples, 0)::bigint
+    WHEN coalesce(s.last_vacuum, s.last_autovacuum, s.last_analyze, s.last_autoanalyze) IS NULL
+         AND c.reltuples > 0 THEN c.reltuples::bigint + s.n_live_tup
+    ELSE s.n_live_tup END
+  FROM pg_class c LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid WHERE c.oid = '%s'::regclass"""
+
 _PLACEMENTS_SQL = """
     SELECT s.shardid, n.nodename, n.nodeport
     FROM pg_dist_shard s
@@ -175,9 +186,7 @@ class CitusShardAdapter(ShardingInfoPort, ShardMapPort, ClusterHealthPort, Write
         pool = await self._get_pool()
         async with pool.acquire(timeout=t) as conn:
             meta = await conn.fetch(_PLACEMENTS_SQL, timeout=t)
-            counts = await self._per_shard(
-                conn, "SELECT coalesce((SELECT n_live_tup FROM pg_stat_user_tables WHERE relid = '%s'::regclass), 0)",
-                "кількість рядків", warnings)
+            counts = await self._per_shard(conn, _SHARD_ROWS_ESTIMATE_SQL, "кількість рядків", warnings)
             sizes = await self._per_shard(
                 conn, "SELECT CASE WHEN set_config('lock_timeout', '1s', true) IS NOT NULL "
                 "THEN pg_total_relation_size('%s') END",

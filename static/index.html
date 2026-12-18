@@ -939,7 +939,7 @@ async function loadDistribution() {
       const tr = el('tr');
       tr.append(el('td', {}, s.shard_id), el('td', {}, s.node),
                 el('td', { class: 'num' }, s.rows == null ? '–' : approx + s.rows.toLocaleString('uk')),
-                el('td', { class: 'num' }, s.size_bytes ? (s.size_bytes / 1024).toFixed(0) + ' КБ' : '–'));
+                el('td', { class: 'num' }, s.size_bytes ? Charts.fmtBytes(s.size_bytes) : '–'));
       tb.appendChild(tr);
     }
   } catch (e) {
