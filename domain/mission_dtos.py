@@ -82,6 +82,8 @@ class MissionDetailsDTO(MissionDTO):
     celestial_body: Optional[CelestialBodyDTO] = None
     crew_members: List[CrewMemberDTO] = []
     links: List[LinkDTO] = []
+    # "index" — шард із місією недоступний, картку зібрано з Elasticsearch і довідників
+    source: Literal["db", "index"] = "db"
 
 
 class AstronautMissionDTO(BaseModel):

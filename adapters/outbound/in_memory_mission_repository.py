@@ -154,6 +154,9 @@ class InMemoryMissionSearch(MissionSearchPort):
     async def count(self) -> int:
         return len(self._items)
 
+    async def get_by_id(self, mission_id: str) -> Optional[MissionDTO]:
+        return self._items.get(mission_id)
+
     async def count_filtered(self, flt: MissionFilter) -> Optional[int]:
         return sum(1 for m in self._items.values() if _match(m, flt))
 

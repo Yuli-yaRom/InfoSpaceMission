@@ -201,6 +201,7 @@
         <h3 style="margin:0" id="detail-title"></h3>
         <button class="btn secondary" id="detail-delete">Видалити місію</button>
       </div>
+      <div class="search-meta" id="detail-source" hidden></div>
       <dl id="detail-body"></dl>
       <div id="detail-crew-box" hidden>
         <h4 style="margin:14px 0 6px">Екіпаж</h4>
@@ -653,10 +654,26 @@ $('next').addEventListener('click', () => { offset += PAGE; loadMissions(); });
 
 // ---- Картка місії ----
 async function showDetail(id) {
-  const res = await fetch('/api/missions/' + encodeURIComponent(id) + '/details');
-  if (!res.ok) return;
+  const src = $('detail-source');
+  let res;
+  try { res = await fetch('/api/missions/' + encodeURIComponent(id) + '/details'); } catch (_) { res = null; }
+  if (!res || !res.ok) {
+    // Раніше картка мовчки не відкривалась — тепер видно чому (напр. 503: і БД, і індекс недоступні)
+    const body = res ? await res.json().catch(() => ({})) : {};
+    $('detail-title').textContent = 'Не вдалося відкрити місію';
+    src.textContent = body.detail || (res ? 'Помилка ' + res.status : 'Сервер недоступний');
+    src.hidden = false;
+    ['detail-body', 'detail-crew', 'detail-links', 'detail-recs'].forEach(k => $(k).replaceChildren());
+    $('detail-crew-box').hidden = true;
+    $('detail').hidden = false;
+    return;
+  }
   const m = await res.json();
   $('detail-title').textContent = m.name;
+  src.hidden = m.source !== 'index';
+  src.textContent = m.source === 'index'
+    ? '⚠ Вузол БД із цією місією недоступний — картку зібрано з пошукового індексу (Elasticsearch) і довідників'
+    : '';
   const dl = $('detail-body'); dl.replaceChildren();
   // Повні назви з довідників (ORM-зв'язки місії); немає в довіднику — лишається код
   if (m.agency) m.agency_id = `${m.agency.id} — ${m.agency.name} (${m.agency.country})`;
@@ -715,9 +732,18 @@ $('add-form').addEventListener('submit', async (e) => {
   const res = await fetch('/api/missions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   if (!res.ok) {
     let msg = 'Помилка ' + res.status;
-    try { const j = await res.json(); if (Array.isArray(j.detail)) msg = j.detail.map(d => d.loc.slice(1).join('.') + ': ' + d.msg).join('; '); } catch (_) {}
+    try {
+      const j = await res.json();
+      if (Array.isArray(j.detail)) msg = j.detail.map(d => d.loc.slice(1).join('.') + ': ' + d.msg).join('; ');
+      else if (j.detail) msg = j.detail;
+    } catch (_) {}
     $('add-error').textContent = msg;
     return;
+  }
+  if (res.status === 202) {
+    // БД (шард) зараз не приймає запис: місія в черзі запису, як рядки генератора
+    $('add-error').textContent = 'Вузол БД зараз не приймає запис — місію поставлено в чергу. Вона вже є в пошуку '
+      + 'й запишеться в БД, коли вузол повернеться (див. «Відмовостійкість»)';
   }
   e.target.reset();
   currentParams = new URLSearchParams(); offset = 0;   // нова місія має найбільший рік лише за збігом — показуємо з початку
