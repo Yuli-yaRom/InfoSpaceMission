@@ -1,6 +1,8 @@
 # InfoSpaceMission
 
 Інформаційна система про космічні місії (FastAPI, гексагональна архітектура).
+Схема архітектури (сервіси, сховища, запасні шляхи при відмовах) — [docs/architecture.svg](docs/architecture.svg)
+(джерело — `docs/architecture.dot`, рендер: `dot -Tsvg docs/architecture.dot -o docs/architecture.svg`).
 Топологія БД, ключ шардування, map-reduce, пошук і кеш — у [docs/db_topology.md](docs/db_topology.md).
 Навантажувальне тестування, видалення даних і відключення шарда без втрати даних — у
 [docs/load_testing.md](docs/load_testing.md); шард на іншому комп'ютері — [docs/multi_host.md](docs/multi_host.md);
