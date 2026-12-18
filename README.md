@@ -7,6 +7,7 @@
 відмови, гарантії й резервні копії — [docs/resilience.md](docs/resilience.md);
 перенесення в іншу БД або на інший сервер — [docs/migration.md](docs/migration.md);
 ORM-моделі та зв'язки — [docs/orm.md](docs/orm.md);
+репліка воркера і перемикання — [docs/replication.md](docs/replication.md);
 вузькі місця, латентність і масштабування — [docs/bottlenecks.md](docs/bottlenecks.md).
 
 ## Сховища
@@ -73,6 +74,7 @@ pytest
 | Відключення шарда без втрати даних; запис на інші воркери триває (черга вузла) | вкладка «Відмовостійкість», `./scripts/outage_demo.sh citus-worker-2 60 2000` |
 | Фонове читання з БД: повзунок, скільки читань виконується зараз, повторів ≤ 20 % | «Навантаження» → «Фонове читання з БД», `GET/PUT /api/reader` |
 | Логи: рівні ERROR / WARNING / INFO / DEBUG з файлу налаштувань | `config/logging.yaml`, `LOG_LEVEL=DEBUG docker compose up -d app`, `logs/app.log` |
+| Гаряча копія воркера (потокова реплікація) і перемикання на неї без втрат | `./scripts/replica.sh start / status / failover / failback`, [docs/replication.md](docs/replication.md) |
 | Резервна копія та відновлення | `python -m tools.backup create`, `check`, `restore` |
 | Латентність під навантаженням (p50/p95/p99 за видами запитів, фіксований RPS) | `docker compose exec app python -m tools.latency_test --rps 10 25 50 --duration 30`, `--cold` — пошук без кешу; `logs/latency.jsonl` |
 | Серія 30-хвилинних замірів без нагляду (максимум, пауза, модифікації, з ES і без) на окремих порожніх томах | `./scripts/benchmark_suite.sh cluster [хвилин]`, `./scripts/benchmark_suite.sh single`; робочий стек зупиняється і повертається; `logs/benchmark_suite.jsonl` |
