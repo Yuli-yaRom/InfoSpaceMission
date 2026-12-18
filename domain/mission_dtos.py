@@ -433,6 +433,8 @@ class SearchResultDTO(SearchPageDTO):
     query: str
     cache: str  # "HIT" | "MISS"
     took_ms: float
+    # "index" — з Elasticsearch (або кешу); "db" — ES недоступний, пошук лише за фільтрами виконано в SQL
+    source: Literal["index", "db"] = "index"
 
 
 class RecentQueryDTO(BaseModel):

@@ -3,7 +3,7 @@ import logging
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Callable, List, Optional, Tuple
+from typing import Awaitable, Callable, List, Optional, Tuple
 
 from application.mission_ports import (
     GetRecommendationsUseCase, MissionCommandUseCase, MissionQueryUseCase,
@@ -17,7 +17,7 @@ from application.write_ledger import WriteLedger
 from domain.dtos import RecommendationDTO
 from domain.mission_dtos import (
     MissionCreateRequest, MissionDetailsDTO, MissionDTO, MissionFilter, MissionPageDTO, RecentQueryDTO,
-    SearchOverloadedError, SearchPageDTO, SearchResultDTO, StatsDTO,
+    SearchHitDTO, SearchOverloadedError, SearchPageDTO, SearchResultDTO, StatsDTO,
 )
 
 log = logging.getLogger(__name__)
@@ -249,8 +249,12 @@ class MissionSearchService(MissionSearchUseCase):
 
     def __init__(self, search: MissionSearchPort, cache: SearchCachePort,
                  recent: RecentQueriesPort, ttl_seconds: int = 300, keep_recent: int = 20,
-                 max_concurrent: Optional[int] = None):
+                 max_concurrent: Optional[int] = None,
+                 filter_fallback: Optional[Callable[[MissionFilter], Awaitable[MissionPageDTO]]] = None):
         self._search = search
+        # Пошук лише за фільтрами (без тексту), коли Elasticsearch недоступний, — ті самі фільтри в SQL
+        # (як список місій). Пошук за текстом без ES неможливий: 503, як і раніше
+        self._filter_fallback = filter_fallback
         self._cache = cache
         self._recent = recent
         self._ttl = ttl_seconds
@@ -282,12 +286,29 @@ class MissionSearchService(MissionSearchUseCase):
         except Exception:
             log.warning("Redis недоступний, шукаємо без кешу", exc_info=True)
         status = "HIT" if page is not None else "MISS"
+        source = "index"
         if page is None:
-            page = await self._search_limited(text, flt)
             try:
-                await self._cache.put(key, page, self._ttl)
-            except Exception:
-                log.warning("Не вдалося записати результат пошуку в Redis", exc_info=True)
+                page = await self._search_limited(text, flt)
+            except SearchOverloadedError:
+                raise
+            except Exception as es_error:  # noqa: BLE001
+                if text.strip() or self._filter_fallback is None:
+                    raise
+                log.warning("Elasticsearch недоступний (%s) — пошук за фільтрами беремо з БД",
+                            type(es_error).__name__)
+                try:
+                    db_page = await self._filter_fallback(flt)
+                except Exception:  # noqa: BLE001 — і БД недоступна: повертаємо помилку пошуку
+                    raise es_error from None
+                page = SearchPageDTO(total=db_page.total, total_exact=db_page.total_exact,
+                                     items=[SearchHitDTO(mission=m) for m in db_page.items])
+                source = "db"
+            else:
+                try:
+                    await self._cache.put(key, page, self._ttl)
+                except Exception:
+                    log.warning("Не вдалося записати результат пошуку в Redis", exc_info=True)
         took_ms = round((time.perf_counter() - started) * 1000, 2)
 
         entry = RecentQueryDTO(query=text.strip(), filters=active_filters(flt), total=page.total,
@@ -302,7 +323,7 @@ class MissionSearchService(MissionSearchUseCase):
             log.warning("Не вдалося оновити список останніх запитів", exc_info=True)
 
         return SearchResultDTO(query=text, total=page.total, total_exact=page.total_exact, items=page.items,
-                               cache=status, took_ms=took_ms)
+                               cache=status, took_ms=took_ms, source=source)
 
     async def recent(self, limit: int = 20) -> List[RecentQueryDTO]:
         try:

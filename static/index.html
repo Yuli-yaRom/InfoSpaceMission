@@ -793,7 +793,15 @@ async function runSearch() {
   const meta = $('search-meta'), box = $('search-results');
   try {
     const res = await fetch('/api/search?' + params);
-    if (!res.ok) throw new Error(res.status);
+    if (!res.ok) {
+      // ES недоступний: пошук за текстом неможливий, а лише за фільтрами — працює з БД
+      if (res.status === 503 && (params.get('q') || '').trim()) {
+        meta.textContent = 'Пошук за текстом недоступний (Elasticsearch). Очистіть поле запиту — ' +
+          'пошук лише за фільтрами працює з бази даних.';
+        box.replaceChildren(); $('search-pager').hidden = true; loadRecent(); return;
+      }
+      throw new Error(res.status);
+    }
     const data = await res.json();
     sTotal = data.total;
     // total_exact=false: збігів більше, ніж ES рахує точно (10 000) — показуємо «понад»
@@ -802,6 +810,8 @@ async function runSearch() {
       el('span', { class: 'badge ' + (data.cache === 'HIT' ? 'hit' : 'miss') }, data.cache),
       el('span', {}, `${data.took_ms.toLocaleString('uk')} мс`),
       el('span', {}, `· знайдено ${totalText}`));
+    if (data.source === 'db') meta.appendChild(
+      el('span', { class: 'badge miss' }, 'з БД: Elasticsearch недоступний, лише фільтри'));
     box.replaceChildren();
     if (!data.items.length) box.appendChild(el('div', { class: 'placeholder' }, 'Нічого не знайдено'));
     for (const h of data.items) {
