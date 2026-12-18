@@ -1,9 +1,9 @@
 """DTO для п. 12 (UI + повний потік), п. 13–15 (шардінг, map-reduce, пошук).
 Схема тимчасова: фінальні поля затверджуються на командній зустрічі.
 """
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class CrewAssignmentDTO(BaseModel):
@@ -24,6 +24,18 @@ class MissionCreateRequest(BaseModel):
     # Екіпаж (таблиця mission_crew). Пишеться разом із місією в одній транзакції; при читанні
     # заповнюється з БД або з пошукового індексу. Порожній — екіпажу немає (автоматичні апарати)
     crew: List[CrewAssignmentDTO] = Field(default_factory=list)
+
+    # Канонічний регістр: тип і статус — великими, тіло — малими (як у довідниках). Фільтри SQL
+    # порівнюють колонку з канонічним значенням напряму, без lower(колонка), — так працюють індекси
+    @field_validator("type", "status")
+    @classmethod
+    def _upper(cls, v: str) -> str:
+        return v.strip().upper()
+
+    @field_validator("celestial_body_id")
+    @classmethod
+    def _lower(cls, v: str) -> str:
+        return v.strip().lower()
 
 
 class MissionDTO(MissionCreateRequest):
@@ -97,6 +109,11 @@ class AstronautSearchResultDTO(BaseModel):
     items: List[AstronautHitDTO]
 
 
+class SearchOverloadedError(Exception):
+    """Одночасних пошукових запитів уже стільки, скільки витримує Elasticsearch: новий відхиляється одразу,
+    а не стає в чергу, що росте без меж (backpressure для читання)."""
+
+
 class MissionFilter(BaseModel):
     body: Optional[str] = None
     type: Optional[str] = None
@@ -105,11 +122,15 @@ class MissionFilter(BaseModel):
     year_to: Optional[int] = None
     limit: int = Field(default=10, ge=1, le=100)
     offset: int = Field(default=0, ge=0)
+    # Напрям сортування за роком запуску: desc — від новіших (за замовчуванням), asc — від старіших
+    order: Literal["desc", "asc"] = "desc"
 
 
 class MissionPageDTO(BaseModel):
     total: int
     items: List[MissionDTO]
+    total_exact: bool = True   # False — total лише нижня межа («понад N»), див. MissionQueryService
+    total_source: str = "sql"  # звідки кількість: "elasticsearch" (точно за фільтрами) або "sql"
 
 
 class StatsDTO(BaseModel):
@@ -332,6 +353,9 @@ class SearchPageDTO(BaseModel):
     """Те, що повертає пошуковий індекс (і що кешується в Redis)."""
     total: int
     items: List[SearchHitDTO]
+    # False — total лише нижня межа («понад N»): точно рахувати сотні мільйонів збігів дорого (секунди),
+    # а для сторінок результатів вистачає перших N (див. ElasticsearchMissionSearchAdapter.TOTAL_HITS_CAP)
+    total_exact: bool = True
 
 
 class SearchResultDTO(SearchPageDTO):
@@ -344,6 +368,7 @@ class RecentQueryDTO(BaseModel):
     query: str
     filters: Dict[str, Any] = {}
     total: int
+    total_exact: bool = True
     status: str  # "Знайдено" | "Пусто"
     cache: str
     at: str  # ISO-час

@@ -103,3 +103,47 @@ def test_second_call_served_from_cache():
 def test_works_when_cache_is_down():
     svc, search, mid = _setup(_BrokenCache())
     assert len(asyncio.run(svc.recommend(mid, 2))) == 2
+
+
+def test_search_bulkhead_rejects_fast_instead_of_queueing():
+    """Понад MAX_CONCURRENT одночасних пошуків — швидка відмова «перевантажено», а не черга без меж."""
+    from application.mission_services import MissionSearchService
+    from domain.mission_dtos import MissionFilter, SearchOverloadedError, SearchPageDTO
+
+    class SlowSearch(InMemoryMissionSearch):
+        async def search(self, text, flt):
+            await asyncio.sleep(0.5)
+            return SearchPageDTO(total=0, items=[])
+
+    class NoCache:
+        async def get(self, key):
+            return None
+
+        async def put(self, key, page, ttl):
+            pass
+
+    class NoRecent:
+        async def push(self, entry, keep):
+            pass
+
+    async def scenario():
+        svc = MissionSearchService(SlowSearch(), NoCache(), NoRecent(), max_concurrent=2)
+        svc.QUEUE_WAIT_S = 0.1
+        results = await asyncio.gather(*(svc.search(f"q{i}", MissionFilter()) for i in range(5)),
+                                       return_exceptions=True)
+        return svc, results
+
+    svc, results = asyncio.run(scenario())
+    assert sum(isinstance(r, SearchOverloadedError) for r in results) == 3 and svc.rejected == 3
+    assert sum(not isinstance(r, Exception) for r in results) == 2
+
+
+def test_overloaded_search_returns_503_with_retry_after(client, monkeypatch):
+    from application.mission_services import MissionSearchService
+    from domain.mission_dtos import SearchOverloadedError
+
+    async def overloaded(self, text, flt):
+        raise SearchOverloadedError("одночасно виконується 16 пошуків")
+    monkeypatch.setattr(MissionSearchService, "_search_limited", overloaded)
+    r = client.get("/api/search", params={"q": "zqxbulkhead1"})
+    assert r.status_code == 503 and r.headers["retry-after"] == "1" and "перевантажений" in r.json()["detail"]

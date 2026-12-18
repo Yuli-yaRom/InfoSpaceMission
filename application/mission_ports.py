@@ -135,8 +135,13 @@ class MissionRepositoryPort(ABC):
         (created_at). Швидкість запису, виміряна самою БД, а не лічильником застосунку. None — не вміє."""
         return None
 
-    async def ensure_created_at_index(self) -> None:
-        """Індекс, з яким count_created_between не сканує всю таблицю (для БД; в пам'яті не потрібен)."""
+    async def ensure_background_indexes(self) -> None:
+        """Індекси, що на великій таблиці будуються у фоні (для БД; в пам'яті не потрібні)."""
+
+    async def count_up_to(self, flt: MissionFilter, cap: int) -> int:
+        """count(*) за фільтром, але не більше cap: точний підрахунок на сотнях мільйонів рядків — десятки
+        секунд, а для сторінок вистачає знати, чи є далі."""
+        return min(await self.count(flt), cap)
 
     @abstractmethod
     async def storage_bytes(self) -> Optional[int]:
@@ -200,6 +205,10 @@ class MissionSearchPort(ABC):
 
     @abstractmethod
     async def count(self) -> int: ...
+
+    async def count_filtered(self, flt: MissionFilter) -> Optional[int]:
+        """Точна кількість місій за фільтрами (без тексту). None — індекс цього не вміє."""
+        return None
 
     @abstractmethod
     async def search(self, text: str, flt: MissionFilter) -> SearchPageDTO: ...

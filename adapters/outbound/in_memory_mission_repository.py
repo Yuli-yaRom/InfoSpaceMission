@@ -72,7 +72,7 @@ class InMemoryMissionRepository(MissionRepositoryPort):
 
     async def find_by_filters(self, flt: MissionFilter) -> List[MissionDTO]:
         found = sorted((m for m in self._items.values() if _match(m, flt)),
-                       key=lambda m: m.launch_year, reverse=True)
+                       key=lambda m: m.launch_year, reverse=flt.order != "asc")
         return found[flt.offset: flt.offset + flt.limit]
 
     async def count(self, flt: Optional[MissionFilter] = None) -> int:
@@ -154,12 +154,15 @@ class InMemoryMissionSearch(MissionSearchPort):
     async def count(self) -> int:
         return len(self._items)
 
+    async def count_filtered(self, flt: MissionFilter) -> Optional[int]:
+        return sum(1 for m in self._items.values() if _match(m, flt))
+
     async def search(self, text: str, flt: MissionFilter) -> SearchPageDTO:
         words = text.lower().split()
         found = [m for m in self._items.values() if _match(m, flt)
                  and all(w in f"{m.name} {m.report} {m.description}".lower() for w in words)]
         if not words:
-            found.sort(key=lambda m: m.launch_year, reverse=True)
+            found.sort(key=lambda m: m.launch_year, reverse=flt.order != "asc")
         hits = []
         for m in found[flt.offset: flt.offset + flt.limit]:
             hl = {f: [h] for f in ("name", "report", "description")

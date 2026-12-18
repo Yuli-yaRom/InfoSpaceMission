@@ -1,5 +1,5 @@
 # Один вузол для порівняння швидкості запису «1 вузол vs 3 воркери» (docs/load_testing.md, розділ 4).
-# Той самий Citus 12.1 і ті самі 12 шардів, але всі на координаторі (CITUS_SINGLE_NODE=1).
+# Той самий Citus 12.1 і ті самі 3 шарди, але всі на координаторі (CITUS_SINGLE_NODE=1).
 # Окремий проєкт compose (name) — окремі томи, дані 3-вузлової конфігурації не зачіпаються.
 #   docker compose down                                   # зупинити 3-вузлову (без -v — дані лишаються)
 #   docker compose -f docker-compose.single.yml up --build
@@ -21,6 +21,15 @@ services:
       - citus_single:/var/lib/postgresql/data
     ports:
       - "5432:5432"
+    # Той самий бюджет пам'яті, що й у docker-compose.yml (3 воркери × 1,5 ГБ + координатор 0,5 ГБ): інакше
+    # порівняння «1 вузол vs 3 воркери» міряло б різну кількість пам'яті, а не топологію
+    command: >-
+      postgres
+      -c shared_buffers=${PG_SINGLE_SHARED_BUFFERS:-5GB}
+      -c effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-6GB}
+      -c work_mem=${PG_WORK_MEM:-32MB}
+      -c maintenance_work_mem=${PG_MAINTENANCE_WORK_MEM:-512MB}
+      -c max_wal_size=${PG_MAX_WAL_SIZE:-4GB}
     # init: true — PID 1 у контейнері стає мінімальний init (tini), а не сам PostgreSQL. Без нього процеси
     # healthcheck, які Docker обірвав по тайм-ауту, «всиновлює» postmaster; коли такий pg_isready завершується
     # з кодом 2, PostgreSQL 16 вважає це аварією свого процесу і перезапускає ВСІ з'єднання вузла
@@ -42,7 +51,7 @@ services:
       - xpack.security.enabled=false
       # Індекс місій створює лише застосунок (зі своїм маппінгом), а не сам Elasticsearch при першому записі
       - action.auto_create_index=-missions*,+*
-      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+      - "ES_JAVA_OPTS=-Xms${ES_HEAP:-4g} -Xmx${ES_HEAP:-4g}"
     volumes:
       - esdata:/usr/share/elasticsearch/data
     ports:

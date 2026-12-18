@@ -24,6 +24,7 @@ from typing import Callable, List, Optional
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
+from adapters.inbound.load_shedding import ReadBulkhead
 from adapters.inbound.rest_api import (
     AstronautRestController, BenchmarkRestController, DataAdminRestController, GeneratorControlRestController,
     MetricsRestController, MissionQueryRestController, MissionRestController,
@@ -219,18 +220,18 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
                     log.warning("Початковий count(*) не вдався (%s) — повторимо за 10 с", e)
                 await asyncio.sleep(10)
 
-        async def created_at_index() -> None:
-            # Індекс для контрольної швидкості запису за БД; будується у фоні, запис не зупиняється
+        async def background_indexes() -> None:
+            # Індекси для швидкості за БД і сторінок списку місій; будуються у фоні, запис не зупиняється
             while True:
                 try:
-                    await repo.ensure_created_at_index()
+                    await repo.ensure_background_indexes()
                     return
                 except Exception as e:  # noqa: BLE001
-                    log.warning("Індекс на created_at не побудовано (%s) — повторимо за 60 с", e)
+                    log.warning("Індекси не побудовано (%s) — повторимо за 60 с", e)
                 await asyncio.sleep(60)
 
         tasks = [asyncio.create_task(recorder.run()), asyncio.create_task(resilience.run()),
-                 asyncio.create_task(created_at_index()),
+                 asyncio.create_task(background_indexes()),
                  asyncio.create_task(initial_count()), asyncio.create_task(sync.run()),
                  asyncio.create_task(reader.run())]
         if run_generator:
@@ -243,13 +244,23 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
             await step()
 
     app = FastAPI(title="InfoSpaceMission", lifespan=lifespan)
+    search_service = MissionSearchService(search, search_cache, recent, ttl_seconds=SEARCH_CACHE_TTL)
     app.include_router(MissionSearchRestController(
-        MissionSearchService(search, search_cache, recent, ttl_seconds=SEARCH_CACHE_TTL),
-        RecommendationService(repo, search, rec_cache)).router)
+        search_service, RecommendationService(repo, search, rec_cache)).router)
+    # Backpressure для читання: понад READ_MAX_CONCURRENT читань з БД — одразу 503, а не черга без меж
+    app.add_middleware(ReadBulkhead, limit=int(os.getenv("READ_MAX_CONCURRENT", "12")), registry=app.state)
+
+    @app.get("/api/load-shedding")
+    async def load_shedding() -> dict:
+        """Скільки запитів прийнято й відхилено обмежувачами: доказ, що система відмовляє швидко, а не висне."""
+        db = getattr(app.state, "read_bulkhead", None)
+        return {"db_reads": db.snapshot() if db else None,
+                "search": {"limit": search_service.MAX_CONCURRENT, "wait_s": search_service.QUEUE_WAIT_S,
+                           "rejected": search_service.rejected}}
     if shards is not None:
         app.include_router(ShardingRestController(ShardingService(shards), MapReduceService(shards)).router)
     app.include_router(SearchSyncRestController(sync).router)
-    app.include_router(MissionQueryRestController(MissionQueryService(repo)).router)
+    app.include_router(MissionQueryRestController(MissionQueryService(repo, search)).router)
     app.include_router(AstronautRestController(astronauts).router)
     app.include_router(MissionRestController(commands).router)
     app.include_router(GeneratorControlRestController(generator, locked=benchmarks.is_running).router)

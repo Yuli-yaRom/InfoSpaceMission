@@ -332,6 +332,24 @@ def test_vacuum_has_no_120s_limit():
     assert "FULL" in repo._pg_pool.conn.sql
     assert repo._pg_pool.conn.timeout == sqlrepo.VACUUM_TIMEOUT_S >= 3600
 
+    # Те саме для фонових індексів: на 190 млн рядків побудова триває хвилини, і 120 с її обірвали б
+    class _IdxConn(_Conn):
+        def __init__(self):
+            self.calls = []
+
+        async def fetchval(self, sql, *a):
+            return None                                   # індексу ще немає
+
+        async def execute(self, sql, timeout="unset"):
+            self.calls.append((sql, timeout))
+
+    repo._pg_pool.conn = _IdxConn()
+    asyncio.run(repo.ensure_background_indexes())
+    creates = [c for c in repo._pg_pool.conn.calls if c[0].startswith("CREATE INDEX CONCURRENTLY")]
+    assert len(creates) == len(SqlMissionRepository.BACKGROUND_INDEXES)
+    assert all(t == sqlrepo.VACUUM_TIMEOUT_S for _, t in creates)
+    assert repo._ready_indexes == set(SqlMissionRepository.BACKGROUND_INDEXES)
+
 
 def test_benchmark_first_window_skips_warmup():
     from application.benchmark_service import windows

@@ -1,4 +1,4 @@
-from typing import Callable, List, Optional
+from typing import Callable, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import PlainTextResponse
@@ -16,7 +16,7 @@ from domain.mission_dtos import (
     MissionCreateRequest, MissionDetailsDTO, MissionDTO, MissionFilter, MissionPageDTO, NodeHealthDTO,
     RecentQueryDTO, ResilienceCheckDTO, ResilienceSnapshotDTO, SearchResultDTO, ShadowReadSettingsPatch,
     ShadowReadStatusDTO,
-    ShardDistributionDTO, StatsDTO, VacuumResultDTO, SearchSyncStatusDTO,
+    ShardDistributionDTO, StatsDTO, VacuumResultDTO, SearchSyncStatusDTO, SearchOverloadedError,
 )
 
 
@@ -26,6 +26,10 @@ def _db_unavailable(e: Exception) -> HTTPException:
 
 
 def _search_unavailable(e: Exception) -> HTTPException:
+    if isinstance(e, SearchOverloadedError):
+        # Не помилка ES, а захист від перевантаження: клієнт може повторити за секунду
+        return HTTPException(status_code=503, headers={"Retry-After": "1"},
+                             detail=f"Пошук перевантажений ({e}) — спробуйте ще раз за секунду")
     return HTTPException(status_code=503, detail=f"Пошук тимчасово недоступний: {type(e).__name__}")
 
 
@@ -49,9 +53,10 @@ class MissionQueryRestController:
         year_to: Optional[int] = None,
         limit: int = 10,
         offset: int = 0,
+        order: Literal["desc", "asc"] = "desc",
     ) -> MissionPageDTO:
         flt = MissionFilter(body=body, type=type, status=status, year_from=year_from,
-                            year_to=year_to, limit=limit, offset=offset)
+                            year_to=year_to, limit=limit, offset=offset, order=order)
         try:
             return await self._uc.list_missions(flt)
         except Exception as e:  # noqa: BLE001
@@ -130,9 +135,10 @@ class MissionSearchRestController:
         year_to: Optional[int] = None,
         limit: int = 10,
         offset: int = 0,
+        order: Literal["desc", "asc"] = "desc",
     ) -> SearchResultDTO:
         flt = MissionFilter(body=body, type=type, status=status, year_from=year_from,
-                            year_to=year_to, limit=limit, offset=offset)
+                            year_to=year_to, limit=limit, offset=offset, order=order)
         try:
             return await self._search.search(q, flt)
         except Exception as e:  # noqa: BLE001

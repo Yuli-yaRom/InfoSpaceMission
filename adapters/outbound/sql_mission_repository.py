@@ -64,7 +64,7 @@ class SqlMissionRepository(MissionRepositoryPort):
             url, pool_pre_ping=True,
             connect_args={"server_settings": CITUS_SESSION_SETTINGS} if url.startswith("postgresql") else {})
         self._session = async_sessionmaker(self._engine, expire_on_commit=False)
-        self._created_at_index_ready = False
+        self._ready_indexes: set = set()   # індекси з BACKGROUND_INDEXES, що вже готові
         # Окремий пул asyncpg для масового запису (COPY) і службових команд (VACUUM, розмір).
         # Лише для PostgreSQL; на SQLite (тести) ті самі методи йдуть через SQLAlchemy Core
         self._pg_pool: Optional[asyncpg.Pool] = None
@@ -135,12 +135,15 @@ class SqlMissionRepository(MissionRepositoryPort):
     def _where(stmt, flt: Optional[MissionFilter]):
         if flt is None:
             return stmt
+        # Значення в БД канонічні (MissionCreateRequest: тип і статус — великими, тіло — малими), тож
+        # порівнюємо з колонкою як є. lower(колонка) = … не давав планувальнику оцінити вибірковість, і
+        # type=CREWED&status=ACTIVE&offset=200 на 190 млн рядків ішов 19 с замість ~1 с
         if flt.body:
-            stmt = stmt.where(func.lower(MissionRow.celestial_body_id) == flt.body.lower())
+            stmt = stmt.where(MissionRow.celestial_body_id == flt.body.lower())
         if flt.type:
-            stmt = stmt.where(func.lower(MissionRow.type) == flt.type.lower())
+            stmt = stmt.where(MissionRow.type == flt.type.upper())
         if flt.status:
-            stmt = stmt.where(func.lower(MissionRow.status) == flt.status.lower())
+            stmt = stmt.where(MissionRow.status == flt.status.upper())
         if flt.year_from is not None:
             stmt = stmt.where(MissionRow.launch_year >= flt.year_from)
         if flt.year_to is not None:
@@ -182,8 +185,14 @@ class SqlMissionRepository(MissionRepositoryPort):
             return [r.to_dto() for r in (await s.scalars(stmt)).all()]
 
     async def find_by_filters(self, flt: MissionFilter) -> List[MissionDTO]:
+        # asc — точне дзеркало desc (у межах року назви йдуть Я→А): тоді той самий індекс
+        # ix_missions_year_name_id читається просто у зворотному напрямі, і обидва варіанти — мілісекунди.
+        # Звичайний «рік ↑, назва ↑» потребував би сортування ~1 млн рядків року в кожному шарді (десятки секунд)
+        # або ще одного індексу на ~18 ГБ
+        order = ((MissionRow.launch_year.asc(), MissionRow.name.desc(), MissionRow.id.desc()) if flt.order == "asc"
+                 else (MissionRow.launch_year.desc(), MissionRow.name, MissionRow.id))
         stmt = (self._where(select(MissionRow), flt)
-                .order_by(MissionRow.launch_year.desc(), MissionRow.name, MissionRow.id)
+                .order_by(*order)
                 .offset(flt.offset).limit(flt.limit).options(_WITH_CREW))
         async with self._session() as s:
             return [r.to_dto() for r in (await s.scalars(stmt)).all()]
@@ -192,6 +201,13 @@ class SqlMissionRepository(MissionRepositoryPort):
         stmt = self._where(select(func.count()).select_from(MissionRow), flt)
         async with self._session() as s:
             return int((await s.execute(stmt)).scalar_one())
+
+    async def count_up_to(self, flt: MissionFilter, cap: int) -> int:
+        # SELECT count(*) FROM (SELECT 1 … LIMIT cap): Citus шле LIMIT у кожен шард, і кожен зупиняється
+        # на cap збігах, замість рахувати всі (40–70 с на 190 млн рядків)
+        sub = self._where(select(MissionRow.id), flt).limit(cap).subquery()
+        async with self._session() as s:
+            return int((await s.execute(select(func.count()).select_from(sub))).scalar_one())
 
     async def iter_batches(self, batch_size: int = 1000) -> AsyncIterator[List[MissionDTO]]:
         last_id = ""
@@ -298,13 +314,25 @@ class SqlMissionRepository(MissionRepositoryPort):
                 await conn.execute(delete(MissionRow))
 
     CREATED_AT_INDEX = "ix_missions_created_at_brin"
+    PAGE_INDEX = "ix_missions_year_name_id"
+    # Індекси, які на великій таблиці будуються у фоні після старту (CREATE INDEX CONCURRENTLY — запис не
+    # зупиняється). На новій БД сторінковий індекс створює ще create_all (orm_models.MissionRow), а BRIN —
+    # тут, бо SQLite його не знає
+    BACKGROUND_INDEXES = {
+        # Рядки дописуються в кінець таблиці, тож час вставки зростає разом із номером сторінки, і BRIN
+        # (мінімум/максимум на кожні 32 сторінки) займає кілобайти замість гігабайтів B-дерева
+        CREATED_AT_INDEX: "ON missions USING brin (created_at) WITH (pages_per_range = 32)",
+        # Той самий порядок, що й ORDER BY списку місій: LIMIT 20 читає 20 записів індексу замість
+        # сортування ~1 млн рядків останнього року в кожному шарді (49 с → мс на 190 млн рядків)
+        PAGE_INDEX: "ON missions (launch_year DESC, name, id)",
+    }
 
     async def count_created_between(self, older_s: float, newer_s: float) -> Optional[int]:
         """count(*) за created_at (годинник координатора, now() транзакції вставки). З BRIN-індексом
         читаються лише сторінки останніх секунд — кілька мс навіть на сотнях мільйонів рядків."""
         if not self._is_pg:
             return None   # SQLite (тести) зберігає created_at рядком без часового поясу — тут не міряємо
-        if not self._created_at_index_ready:
+        if self.CREATED_AT_INDEX not in self._ready_indexes:
             return None   # без індексу це був би повний скан сотень мільйонів рядків щосекунди
         pool = await self._pg()
         async with pool.acquire() as conn:
@@ -312,29 +340,27 @@ class SqlMissionRepository(MissionRepositoryPort):
                 "SELECT count(*) FROM missions WHERE created_at > now() - make_interval(secs => $1) "
                 "AND created_at <= now() - make_interval(secs => $2)", float(older_s), float(newer_s), timeout=10))
 
-    async def ensure_created_at_index(self) -> None:
-        """BRIN-індекс на created_at: рядки дописуються в кінець таблиці, тож час вставки зростає разом
-        з номером сторінки, і BRIN (мінімум/максимум на кожні 32 сторінки) займає кілобайти замість
-        гігабайтів B-дерева й майже не гальмує запис. CONCURRENTLY — запис під час побудови не зупиняється;
-        на 190 млн рядків побудова читає всю таблицю один раз (хвилини)."""
+    async def ensure_background_indexes(self) -> None:
+        """Будує відсутні індекси з BACKGROUND_INDEXES по черзі. CONCURRENTLY — запис під час побудови не
+        зупиняється; на 190 млн рядків кожен читає всю таблицю один раз (хвилини)."""
         if not self._is_pg:
             return
         pool = await self._pg()
-        async with pool.acquire() as conn:
-            valid = await conn.fetchval(
-                "SELECT i.indisvalid FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid "
-                "WHERE c.relname = $1", self.CREATED_AT_INDEX)
-            if valid:
-                self._created_at_index_ready = True
-                return
-            if valid is False:   # попередня побудова обірвалась — індекс лишився недійсним
-                await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {self.CREATED_AT_INDEX}", timeout=None)
-            log.info("Будую BRIN-індекс %s на missions(created_at) — запис не зупиняється", self.CREATED_AT_INDEX)
-            start = time.monotonic()
-            await conn.execute(f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {self.CREATED_AT_INDEX} "
-                               "ON missions USING brin (created_at) WITH (pages_per_range = 32)", timeout=None)
-            log.info("BRIN-індекс %s готовий за %.0f с", self.CREATED_AT_INDEX, time.monotonic() - start)
-            self._created_at_index_ready = True
+        for name, definition in self.BACKGROUND_INDEXES.items():
+            async with pool.acquire() as conn:
+                valid = await conn.fetchval(
+                    "SELECT i.indisvalid FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid "
+                    "WHERE c.relname = $1", name)
+                if valid is False:   # попередня побудова обірвалась — індекс лишився недійсним
+                    await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}", timeout=VACUUM_TIMEOUT_S)
+                if not valid:
+                    log.info("Будую індекс %s — запис не зупиняється", name)
+                    start = time.monotonic()
+                    # Не timeout=None: це означало б command_timeout пулу (120 с) — побудову скасувало б посередині
+                    await conn.execute(f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} {definition}",
+                                       timeout=VACUUM_TIMEOUT_S)
+                    log.info("Індекс %s готовий за %.0f с", name, time.monotonic() - start)
+            self._ready_indexes.add(name)
 
     async def storage_bytes(self) -> Optional[int]:
         if not self._is_pg:

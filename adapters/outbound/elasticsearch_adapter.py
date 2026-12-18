@@ -3,7 +3,7 @@
 Маппінг: report/description — text з analyzer: english (стемінг: landing ≈ landed ≈ lands),
 фільтри — keyword (з нормалізатором до нижнього регістру).
 """
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from elasticsearch import AsyncElasticsearch
 from elasticsearch.helpers import async_bulk
@@ -30,7 +30,11 @@ _MAPPING = {
         "crew": {"properties": {"astronaut_id": {"type": "keyword"}, "role": {"type": "keyword", "index": False}}},
     }
 }
-_SETTINGS = {"analysis": {"normalizer": {"lower": {"type": "custom", "filter": ["lowercase"]}}}}
+# 6 шардів: запит до індексу виконується паралельно — по потоку на шард. З одним шардом (192 млн
+# документів, 29 ГБ) ES обробляв запит в одному потоці з 10 ядер. Наявний індекс розділено так само
+# (_split, docs/load_testing.md, «Вузькі місця»); реплік немає — вузол ES один
+_SETTINGS = {"number_of_shards": 6, "number_of_replicas": 0,
+             "analysis": {"normalizer": {"lower": {"type": "custom", "filter": ["lowercase"]}}}}
 
 _HIGHLIGHT = {
     "pre_tags": ["<mark>"],
@@ -85,6 +89,12 @@ class ElasticsearchMissionSearchAdapter(MissionSearchPort):
         await self._ensure_index()
         return int((await self._es.count(index=self._index))["count"])
 
+    async def count_filtered(self, flt: MissionFilter) -> Optional[int]:
+        # Фільтри по keyword/integer ES тримає як закешовані бітові множини: точний count за тілом, типом,
+        # статусом і роками на 190 млн документів — ~2 мс (перший раз ~1 с). Той самий count(*) у Citus — 17 с
+        res = await self._es.count(index=self._index, query={"bool": {"filter": self._filters(flt)}})
+        return int(res["count"])
+
     @staticmethod
     def _filters(flt: MissionFilter) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
@@ -100,21 +110,35 @@ class ElasticsearchMissionSearchAdapter(MissionSearchPort):
     def _to_dto(hit: Dict[str, Any]) -> MissionDTO:
         return MissionDTO(id=hit["_id"], **hit["_source"])
 
+    # Скільки збігів рахувати точно. track_total_hits=True змушує ES перебрати всі збіги: на 190 млн
+    # документів «moon landing» (140 млн збігів) — 4,8 с, з межею 10 000 — 0,12 с. Глибше 10 000
+    # результатів ES однаково не гортає (index.max_result_window), тож для сторінок межа нічого не змінює
+    TOTAL_HITS_CAP = 10_000
+
     async def search(self, text: str, flt: MissionFilter) -> SearchPageDTO:
         has_text = bool(text.strip())
+        # operator=and — у документі мають бути всі слова запиту (як у пошуковиках). Релевантніше й удвічі
+        # швидше: з «будь-яким словом» кожне слово синтетичного словника збігається з десятками мільйонів
+        # документів. prefix_length=1 — опечатку в першій літері не шукаємо: менше варіантів для fuzziness
         must = ([{"multi_match": {"query": text, "fields": ["name^3", "report", "description"],
-                                  "fuzziness": "AUTO"}}] if has_text else [{"match_all": {}}])
+                                  "operator": "and", "fuzziness": "AUTO", "prefix_length": 1}}]
+                if has_text else [{"match_all": {}}])
         kwargs: Dict[str, Any] = dict(
-            index=self._index, from_=flt.offset, size=flt.limit, track_total_hits=True,
+            index=self._index, from_=flt.offset, size=flt.limit, track_total_hits=self.TOTAL_HITS_CAP,
             query={"bool": {"must": must, "filter": self._filters(flt)}})
         if has_text:
             kwargs["highlight"] = _HIGHLIGHT
+            # Рання зупинка: кожен шард перестає перебирати збіги, набравши TOTAL_HITS_CAP, і бере найкращі
+            # з них. Запит зі словами, що є в мільйонах документів, — 30 мс замість 350 (і в 10 разів менше
+            # CPU, а саме CPU обмежувало пошук під навантаженням). Для таких запитів топ обирається з перших
+            # ~60 000 збігів, а не з усіх; кількість і так «понад 10 000». Вибіркові запити — повні й точні
+            kwargs["terminate_after"] = self.TOTAL_HITS_CAP
         else:
-            kwargs["sort"] = [{"launch_year": "desc"}]
+            kwargs["sort"] = [{"launch_year": flt.order}]
         res = await self._es.search(**kwargs)
         hits = res["hits"]
         return SearchPageDTO(
-            total=hits["total"]["value"],
+            total=hits["total"]["value"], total_exact=hits["total"].get("relation", "eq") == "eq",
             items=[SearchHitDTO(mission=self._to_dto(h), highlights=h.get("highlight", {}))
                    for h in hits["hits"]])
 
@@ -165,7 +189,14 @@ class ElasticsearchMissionSearchAdapter(MissionSearchPort):
 
     async def clear(self) -> None:
         self._ready = False
-        await self._es.indices.delete(index=self._index, ignore_unavailable=True)
+        # Назва може бути псевдонімом (після _split: missions-v2 -> missions-v3), а ES не видаляє індекс за
+        # псевдонімом — видаляємо справжні індекси, на які він вказує; новий створиться під тією ж назвою
+        targets = [self._index]
+        try:
+            targets = list(await self._es.indices.get_alias(name=self._index)) or targets
+        except Exception:
+            pass                                  # псевдоніма немає — назва і є індексом
+        await self._es.indices.delete(index=",".join(targets), ignore_unavailable=True)
         await self.init_index()
 
 

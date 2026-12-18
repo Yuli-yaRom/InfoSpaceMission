@@ -140,6 +140,21 @@ def test_es_search_requests_html_encoded_highlight():
     assert "report" in es.last["query"]["bool"]["must"][0]["multi_match"]["fields"]
 
 
+def test_es_search_counts_hits_only_up_to_cap():
+    """Точний total для мільйонів збігів коштує секунди — ES рахує до 10 000, а UI показує «понад 10 000»."""
+    class ManyHits(_FakeES):
+        async def search(self, **kw):
+            self.last = kw
+            return {"hits": {"total": {"value": 10_000, "relation": "gte"}, "hits": []}}
+
+    es = ManyHits()
+    page = asyncio.run(ElasticsearchMissionSearchAdapter(client=es).search("moon landing", MissionFilter()))
+    assert es.last["track_total_hits"] == 10_000
+    assert page.total == 10_000 and page.total_exact is False
+    page = asyncio.run(ElasticsearchMissionSearchAdapter(client=_FakeES()).search("x", MissionFilter()))
+    assert page.total_exact is True
+
+
 # ---------- Redis-адаптери (фейковий клієнт) ----------
 class _FakePipe:
     def __init__(self, r):
@@ -245,3 +260,45 @@ def test_mapreduce_terms_top20_without_stop_words(client):
 
 def test_mapreduce_unknown_job(client):
     assert client.get("/api/mapreduce/nope").status_code == 404
+
+
+def test_es_search_requires_all_words_and_new_index_is_sharded():
+    from adapters.outbound.elasticsearch_adapter import _SETTINGS
+    es = _FakeES()
+    asyncio.run(ElasticsearchMissionSearchAdapter(client=es).search("moon landing", MissionFilter()))
+    mm = es.last["query"]["bool"]["must"][0]["multi_match"]
+    assert mm["operator"] == "and" and mm["prefix_length"] == 1
+    assert _SETTINGS["number_of_shards"] == 6
+
+
+def test_clear_deletes_concrete_index_behind_alias():
+    """Після _split назва missions-v2 — псевдонім missions-v3: видаляти треба справжній індекс."""
+    calls = []
+
+    class Indices:
+        async def get_alias(self, name):
+            return {"missions-v3": {"aliases": {name: {}}}}
+
+        async def delete(self, index, ignore_unavailable):
+            calls.append(index)
+
+        async def exists(self, index):
+            return False
+
+        async def create(self, **kw):
+            calls.append(("create", kw["index"]))
+
+    class ES:
+        indices = Indices()
+
+    asyncio.run(ElasticsearchMissionSearchAdapter(client=ES()).clear())
+    assert calls[0] == "missions-v3" and calls[1][0] == "create"
+
+
+def test_text_search_terminates_early_but_listing_by_year_does_not():
+    es = _FakeES()
+    adapter = ElasticsearchMissionSearchAdapter(client=es)
+    asyncio.run(adapter.search("mars rover", MissionFilter()))
+    assert es.last["terminate_after"] == adapter.TOTAL_HITS_CAP
+    asyncio.run(adapter.search("", MissionFilter()))
+    assert "terminate_after" not in es.last       # сортування за роком мусить бачити всі документи
