@@ -302,3 +302,15 @@ def test_text_search_terminates_early_but_listing_by_year_does_not():
     assert es.last["terminate_after"] == adapter.TOTAL_HITS_CAP
     asyncio.run(adapter.search("", MissionFilter()))
     assert "terminate_after" not in es.last       # сортування за роком мусить бачити всі документи
+
+
+def test_similar_missions_stop_early_so_they_cannot_time_out():
+    """Без ранньої зупинки рекомендації тривали 24 с і відкривали спільний запобіжник ES (ламали пошук)."""
+    from domain.mission_dtos import MissionDTO
+    es = _FakeES()
+    adapter = ElasticsearchMissionSearchAdapter(client=es)
+    m = MissionDTO(id="m1", name="M", type="ROVER", status="ACTIVE", agency_id="NASA",
+                   celestial_body_id="mars", launch_year=2000)
+    asyncio.run(adapter.find_similar(m, 5))
+    assert es.last["terminate_after"] == adapter.SIMILAR_TERMINATE_AFTER and es.last["track_total_hits"] is False
+    assert es.last["query"]["bool"]["should"][0]["more_like_this"]["max_query_terms"] == 12

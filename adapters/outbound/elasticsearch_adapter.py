@@ -143,13 +143,20 @@ class ElasticsearchMissionSearchAdapter(MissionSearchPort):
             items=[SearchHitDTO(mission=self._to_dto(h), highlights=h.get("highlight", {}))
                    for h in hits["hits"]])
 
+    # Рекомендаціям досить найкращих серед перших кандидатів: без ранньої зупинки «те саме тіло» й
+    # more_like_this збігалися з десятками мільйонів документів — 24,6 с, тайм-аут, і ці тайм-аути
+    # відкривали спільний запобіжник ES, ламаючи й пошук. З зупинкою на 2 000 збігів на шард — ~0,4 с
+    SIMILAR_TERMINATE_AFTER = 2_000
+
     async def find_similar(self, mission: MissionDTO, limit: int) -> List[MissionDTO]:
-        res = await self._es.search(index=self._index, size=limit, query={
+        res = await self._es.search(
+            index=self._index, size=limit, track_total_hits=False,
+            terminate_after=self.SIMILAR_TERMINATE_AFTER, query={
             "bool": {
                 "should": [
                     {"more_like_this": {"fields": ["name", "report", "description"],
                                         "like": [{"_index": self._index, "_id": mission.id}],
-                                        "min_term_freq": 1, "min_doc_freq": 1}},
+                                        "min_term_freq": 1, "min_doc_freq": 1, "max_query_terms": 12}},
                     {"term": {"celestial_body_id": {"value": mission.celestial_body_id.lower(), "boost": 2}}},
                     {"term": {"type": {"value": mission.type.lower(), "boost": 1.5}}},
                     {"term": {"agency_id": {"value": mission.agency_id.lower(), "boost": 0.5}}},
