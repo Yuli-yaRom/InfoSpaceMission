@@ -114,6 +114,7 @@ pytest
 - `GET/POST /api/benchmarks`, `GET /api/benchmarks/current`, `POST /api/benchmarks/stop`, `DELETE /api/benchmarks/{id}`
 - `GET  /api/data/preview?<фільтри>`, `DELETE /api/data?<фільтри>`, `DELETE /api/data/all?confirm=yes`,
   `POST /api/data/vacuum?full=`, `DELETE /api/missions/{id}` — видалення
+- `GET  /api/logs?level=INFO&q=&after=&limit=` — справжні рядки логу застосунку (ті самі, що в `logs/app.log`), найновіші першими; їх показує «Журнал» на вкладці «Відмовостійкість»
 - `GET  /api/cluster/health`, `GET /api/cluster/events`, `POST /api/resilience/snapshot`, `POST /api/resilience/check`
 - `GET  /api/cluster/breakers` — запобіжники (circuit breaker) Redis і Elasticsearch: стан, помилок підряд, відхилено одразу
 - `GET/POST /api/sharding/rebalance` — ребалансування шардів (після додавання вузла)

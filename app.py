@@ -286,6 +286,15 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
     # Backpressure для читання: понад READ_MAX_CONCURRENT читань з БД — одразу 503, а не черга без меж
     app.add_middleware(ReadBulkhead, limit=int(os.getenv("READ_MAX_CONCURRENT", "12")), registry=app.state)
 
+    from logging_setup import attach_memory_logs
+    memory_logs = attach_memory_logs()
+
+    @app.get("/api/logs")
+    async def logs(level: str = "INFO", after: int = 0, limit: int = 200, q: str = "") -> dict:
+        """Справжні рядки логу застосунку (ті самі, що в logs/app.log), найновіші першими.
+        level — мінімальний рівень (DEBUG | INFO | WARNING | ERROR), after — лише новіші за seq, q — пошук у тексті."""
+        return {"items": memory_logs.query(level, after, max(1, min(limit, 1000)), q), "last": memory_logs.seq}
+
     @app.get("/api/load-shedding")
     async def load_shedding() -> dict:
         """Скільки запитів прийнято й відхилено обмежувачами: доказ, що система відмовляє швидко, а не висне."""

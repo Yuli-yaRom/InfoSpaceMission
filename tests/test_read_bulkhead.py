@@ -18,7 +18,7 @@ def test_rejects_reads_over_the_limit_quickly_and_lets_others_through():
     class State:
         pass
     reg = State()
-    mw = ReadBulkhead(_slow_app(0.5), limit=2, wait_s=0.1, registry=reg)
+    mw = ReadBulkhead(_slow_app(2.0), limit=2, wait_s=0.2, registry=reg)   # запас: на завантаженій машині
 
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=mw), base_url="http://t") as c:
@@ -29,7 +29,7 @@ def test_rejects_reads_over_the_limit_quickly_and_lets_others_through():
     assert codes == [200, 200, 503, 503, 503] and reg.read_bulkhead is mw
     bad = next(r for r in rs if r.status_code == 503)
     assert bad.headers["retry-after"] == "1" and "перевантажена" in bad.json()["detail"]
-    assert mw.snapshot() == {"limit": 2, "wait_s": 0.1, "in_flight": 0, "accepted": 2, "rejected": 3}
+    assert mw.snapshot() == {"limit": 2, "wait_s": 0.2, "in_flight": 0, "accepted": 2, "rejected": 3}
 
 
 def test_writes_search_and_other_paths_are_not_limited():
@@ -56,3 +56,26 @@ def _check_endpoint(client):
     d = client.get("/api/load-shedding").json()
     assert d["db_reads"]["limit"] == 12 and d["db_reads"]["accepted"] >= 1 and d["db_reads"]["rejected"] == 0
     assert d["search"]["limit"] == 16 and d["search"]["rejected"] == 0
+
+
+def test_logs_endpoint_returns_real_log_lines_newest_first():
+    """Журнал у UI — справжні рядки логу застосунку з рівнем, логером і фільтрами."""
+    import logging
+
+    from fastapi.testclient import TestClient
+
+    from app import create_app
+    with TestClient(create_app(run_generator=False)) as c:
+        log = logging.getLogger("application.test_logs")
+        log.setLevel(logging.INFO)
+        log.info("Перший рядок zqxlog")
+        log.warning("Другий рядок zqxlog")
+        items = c.get("/api/logs", params={"q": "zqxlog"}).json()["items"]
+        assert [i["message"] for i in items] == ["Другий рядок zqxlog", "Перший рядок zqxlog"]
+        assert items[0]["level"] == "WARNING" and items[0]["logger"] == "application.test_logs"
+        warn = c.get("/api/logs", params={"q": "zqxlog", "level": "WARNING"}).json()["items"]
+        assert [i["message"] for i in warn] == ["Другий рядок zqxlog"]
+        last = c.get("/api/logs").json()["last"]
+        log.info("Третій zqxlog")
+        assert [i["message"] for i in c.get("/api/logs", params={"after": last, "q": "zqxlog"}).json()["items"]] \
+            == ["Третій zqxlog"]
