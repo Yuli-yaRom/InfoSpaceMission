@@ -75,6 +75,13 @@ class InMemoryMissionRepository(MissionRepositoryPort):
                        key=lambda m: m.launch_year, reverse=flt.order != "asc")
         return found[flt.offset: flt.offset + flt.limit]
 
+    async def find_by_text(self, words: List[str], flt: MissionFilter, timeout_s: float) -> List[MissionDTO]:
+        ws = [w.lower() for w in words]
+        hit = lambda m: all(any(w in f.lower() for f in (m.name, m.report, m.description)) for w in ws)  # noqa: E731
+        found = sorted((m for m in self._items.values() if _match(m, flt) and hit(m)),
+                       key=lambda m: m.launch_year, reverse=flt.order != "asc")
+        return found[flt.offset: flt.offset + flt.limit]
+
     async def count(self, flt: Optional[MissionFilter] = None) -> int:
         if flt is None:
             return len(self._items)

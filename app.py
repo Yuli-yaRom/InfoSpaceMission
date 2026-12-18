@@ -282,7 +282,9 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
             await step()
 
     app = FastAPI(title="InfoSpaceMission", lifespan=lifespan)
-    search_service = MissionSearchService(search, search_cache, recent, ttl_seconds=SEARCH_CACHE_TTL)
+    query_service = MissionQueryService(repo, search, details_from_index=details_from_reference)
+    search_service = MissionSearchService(search, search_cache, recent, ttl_seconds=SEARCH_CACHE_TTL,
+                                          db_fallback=query_service.search_db)
     app.include_router(MissionSearchRestController(
         search_service, RecommendationService(repo, search, rec_cache)).router)
     # Backpressure для читання: понад READ_MAX_CONCURRENT читань з БД — одразу 503, а не черга без меж
@@ -307,8 +309,7 @@ def create_app(run_generator: bool = True, database_url: Optional[str] = None,
     if shards is not None:
         app.include_router(ShardingRestController(ShardingService(shards), MapReduceService(shards)).router)
     app.include_router(SearchSyncRestController(sync).router)
-    app.include_router(MissionQueryRestController(
-        MissionQueryService(repo, search, details_from_index=details_from_reference)).router)
+    app.include_router(MissionQueryRestController(query_service).router)
     app.include_router(AstronautRestController(astronauts).router)
     app.include_router(MissionRestController(commands).router)
     app.include_router(GeneratorControlRestController(generator, locked=benchmarks.is_running).router)
