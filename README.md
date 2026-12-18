@@ -8,6 +8,7 @@
 перенесення в іншу БД або на інший сервер — [docs/migration.md](docs/migration.md);
 ORM-моделі та зв'язки — [docs/orm.md](docs/orm.md);
 репліка воркера і перемикання — [docs/replication.md](docs/replication.md);
+шпаргалка для захисту (цифри, порядок демо, питання) — [docs/defense.md](docs/defense.md);
 вузькі місця, латентність і масштабування — [docs/bottlenecks.md](docs/bottlenecks.md).
 
 ## Сховища
